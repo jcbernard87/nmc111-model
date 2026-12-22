@@ -47,30 +47,71 @@ jobs:
       - name: Table and plot
         if: always()
         run: python -m benchmarks.pybamm_dfn pybamm.png
-      - name: Explore (temporary)
-        if: always()
-        run: |
-          cat > scan.py <<'P'
-          from concurrent.futures import ProcessPoolExecutor
-          from benchmarks.pybamm_dfn import run_nmc, run_pybamm
-          from nmc_model.uniform.params import Params
-          def one(a):
-              f, L, c, V, n = a
-              try:
-                  r = f(Params(mode="corrected", L_cath_um=L, C_rate=c, V_min=V), n)
-                  return f"SCAN {f.__name__} {L} um {c}C {V} V level {n} capacity {r.capacity:.5f} c_e {r.c_e.min():.2e}..{r.c_e.max():.2e}"
-              except Exception as e:
-                  return f"SCAN {f.__name__} {L} um {c}C {V} V level {n} {type(e).__name__}: {e}"
-          if __name__ == "__main__":
-              jobs = [(f, L, c, 3.0, n) for f in (run_nmc, run_pybamm) for L in (24.0, 100.0)
-                      for c in (5.0, 7.0, 10.0, 12.0, 15.0) for n in (0, 1)]
-              jobs += [(run_pybamm, 24.0, c, V, 2) for c in (0.5, 1.0) for V in (2.5, 3.0)]
-              with ProcessPoolExecutor(4) as x:
-                  print("\n".join(x.map(one, jobs)))
-          P
-          PYTHONPATH=. python scan.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: pybamm-plot
           path: pybamm.png
+
+  diagnose:      # temporary
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PYBAMM_DISABLE_TELEMETRY: "true"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install GCC 14
+        timeout-minutes: 10
+        run: |
+          if ! command -v gfortran-14 || ! command -v g++-14; then
+            sudo apt-get -o Acquire::Retries=3 update -q
+            sudo apt-get -o Acquire::Retries=3 install -y gcc-14 g++-14 gfortran-14
+          fi
+          echo "FC=gfortran-14" >> "$GITHUB_ENV"
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
+      - name: Install bandsolver, PyBaMM and this package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install "bandsolver @ git+https://github.com/jcbernard87/bandsolver@v0.1.3"
+          python -m pip install -e ".[test,benchmark]" pytest-xdist ruff
+      - name: Diagnose
+        run: |
+          cat > diag.py <<'P'
+          import sys, time
+          import numpy as np, pybamm
+          import benchmarks.pybamm_dfn as b
+          from concurrent.futures import ProcessPoolExecutor
+          VAR = {"base": (1e-8, {}), "suppress": (1e-8, {"suppress_algebraic_error": True}), "tol1e-7": (1e-7, {}),
+                 "tol1e-6": (1e-6, {}), "tol1e-9": (1e-9, {}), "order2": (1e-8, {"max_order_bdf": 2})}
+          Solver, solve = pybamm.IDAKLUSolver, pybamm.Simulation.solve
+          def one(a):
+              name, L, C, lev = a
+              tol, opt = VAR[name]
+              out = []
+              pybamm.IDAKLUSolver = lambda **k: Solver(rtol=tol, atol=tol, options=opt, on_failure="ignore")
+              def cap(self, *x, **k):
+                  k.pop("t_interp", None)
+                  s = solve(self, *x, **k)
+                  th = s["Positive particle surface stoichiometry"].entries
+                  th = th.reshape(-1, th.shape[-1])
+                  v = s["Voltage [V]"].entries
+                  out.append(f"{s.termination} steps {len(s.t)} t {s.t[-1]:.6f} dt {np.diff(s.t[-4:])} V {v[-3:]} 1-th min {1-th[:,-1].max():.2e} max {1-th[:,-1].min():.2e} mid-t {s.t[len(s.t)//2]:.3f}")
+                  return s
+              pybamm.Simulation.solve = cap
+              t0 = time.time()
+              try:
+                  r = b.run_pybamm(b.BASE.with_(L_cath_um=L, C_rate=C), lev); res = f"OK {r.capacity:.7f}"
+              except Exception as e:
+                  res = f"{type(e).__name__} {str(e)[:120]}"
+              return f"DIAG {name} {L} um {C}C l{lev} [{time.time()-t0:.0f} s] {res} || {' '.join(out)}"
+          if __name__ == "__main__":
+              cases = [(24.0, 0.5, 1), (24.0, 0.5, 2), (24.0, 5.0, 3), (100.0, 12.0, 2), (100.0, 15.0, 1)]
+              jobs = [(v, *c) for c in cases for v in VAR]
+              with ProcessPoolExecutor(4) as x:
+                  for s in x.map(one, jobs): print(s, flush=True)
+          P
+          PYTHONPATH=. python diag.py

@@ -108,7 +108,7 @@ def test_a_run_that_stops_early_is_an_error(code):
 
 
 # Largest voltage difference allowed between the codes [V]
-MAX_DV = {"24um_0.5C": 5.0e-6, "24um_1C": 5.0e-6, "24um_2C": 5.0e-6, "24um_5C": 5.0e-6, "100um_10C": 1.0e-4}
+MAX_DV = {"24um_0.5C": 5.0e-6, "24um_1C": 5.0e-6, "24um_2C": 5.0e-6, "24um_5C": 5.0e-6, "100um_12C": 1.0e-4}
 
 
 def test_every_case_is_tested():
@@ -145,5 +145,5 @@ def test_thick_cell_is_limited_by_the_electrolyte():
     """The 100 um case tests transport: it delivers less than 90 % of the 24 um cell's capacity at the same rate."""
     from benchmarks.pybamm_dfn import CASES as cells
     from benchmarks.pybamm_dfn import run_nmc
-    p = cells["100um_10C"]
+    p = cells["100um_12C"]
     assert run_nmc(p, 0).capacity < 0.9 * run_nmc(p.with_(L_cath_um=24.0), 0).capacity
