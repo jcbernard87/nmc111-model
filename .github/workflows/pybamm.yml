@@ -55,14 +55,16 @@ jobs:
           from benchmarks.pybamm_dfn import run_nmc, run_pybamm
           from nmc_model.uniform.params import Params
           def one(a):
-              f, L, c = a
+              f, L, c, V, n = a
               try:
-                  r = f(Params(mode="corrected", L_cath_um=L, C_rate=c), 0)
-                  return f"SCAN {f.__name__} {L} um {c}C capacity {r.capacity:.5f} c_e {r.c_e.min():.2e}..{r.c_e.max():.2e}"
+                  r = f(Params(mode="corrected", L_cath_um=L, C_rate=c, V_min=V), n)
+                  return f"SCAN {f.__name__} {L} um {c}C {V} V level {n} capacity {r.capacity:.5f} c_e {r.c_e.min():.2e}..{r.c_e.max():.2e}"
               except Exception as e:
-                  return f"SCAN {f.__name__} {L} um {c}C {type(e).__name__}: {e}"
+                  return f"SCAN {f.__name__} {L} um {c}C {V} V level {n} {type(e).__name__}: {e}"
           if __name__ == "__main__":
-              jobs = [(f, L, c) for f in (run_nmc, run_pybamm) for L in (24.0, 100.0) for c in (3.0, 5.0, 7.0, 10.0, 15.0)]
+              jobs = [(f, L, c, 3.0, n) for f in (run_nmc, run_pybamm) for L in (24.0, 100.0)
+                      for c in (5.0, 7.0, 10.0, 12.0, 15.0) for n in (0, 1)]
+              jobs += [(run_pybamm, 24.0, c, V, 2) for c in (0.5, 1.0) for V in (2.5, 3.0)]
               with ProcessPoolExecutor(4) as x:
                   print("\n".join(x.map(one, jobs)))
           P

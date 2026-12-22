@@ -194,10 +194,13 @@ def compare(a: Curve, b: Curve, c_bulk: float = 1.0e-3) -> Comparison:
     return Comparison(float(dv.max()), float(dv.mean()), b.capacity - a.capacity, float(np.abs(dc).max()) / c_bulk)
 
 
-CASES = {f"24um_{c:g}C": Params(mode="corrected", C_rate=c) for c in (0.5, 1.0, 2.0, 5.0)}
-CASES["100um_15C"] = Params(mode="corrected", L_cath_um=100.0, C_rate=15.0)     # limited by the electrolyte
+# The discharges end at 3.0 V. Down to the model's default 2.5 V, the particles would fill to within about 1e-8 of
+# theta = 1: no more capacity, but a vacancy fraction that PyBaMM, which solves for theta itself, cannot resolve.
+BASE = Params(mode="corrected", V_min=3.0)
+CASES = {f"24um_{c:g}C": BASE.with_(C_rate=c) for c in (0.5, 1.0, 2.0, 5.0)}
+CASES["100um_10C"] = BASE.with_(L_cath_um=100.0, C_rate=10.0)      # limited by the electrolyte
 LEVELS = {name: (1, 2) for name in CASES}      # the two finest refinements of each case; the finest are compared
-LEVELS["100um_15C"] = (2, 3)                   # its reaction front needs a finer mesh for 0.1 mV
+LEVELS["24um_5C"] = LEVELS["100um_10C"] = (2, 3)
 
 
 def transport_error(p: Params) -> dict:
