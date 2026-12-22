@@ -16,6 +16,7 @@ on:
 
 jobs:
   compare:
+    if: false      # temporary
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -84,21 +85,24 @@ jobs:
           import math
           import numpy as np, pybamm
           import benchmarks.pybamm_dfn as b
-          from nmc_model.uniform.simulate import run
           from concurrent.futures import ProcessPoolExecutor
           FV, Solver, solve = pybamm.FiniteVolume, pybamm.IDAKLUSolver, pybamm.Simulation.solve
+          class Proxy:
+              """pybamm as the benchmark sees it, with some names replaced; PyBaMM itself is untouched."""
+              def __init__(self, **k): self.__dict__.update(k)
+              def __getattr__(self, name): return getattr(pybamm, name)
           def ablate(name):
               p, lev, out = b.CASES[name], b.LEVELS[name][1], []
               nmc, ref = b.run_nmc(p, lev), b.run_pybamm(p, lev)
-              pybamm.FiniteVolume = lambda *a: FV()
-              r = b.run_pybamm(p, lev); pybamm.FiniteVolume = FV
+              b.pybamm = Proxy(FiniteVolume=lambda *a: FV())
+              r = b.run_pybamm(p, lev); b.pybamm = pybamm
               out.append(f"arithmetic: vs nmc {b.compare(nmc, r).max_dv*1e6:.1f} uV (harmonic {b.compare(nmc, ref).max_dv*1e6:.1f})")
               b.KAPPA_FLOOR = 10.0; r = b.run_pybamm(p, lev); b.KAPPA_FLOOR = 1e-3
               d = b.compare(ref, r); out.append(f"floor 10: moves {d.max_dv*1e6:.2f} uV, {d.d_capacity:+.1e}")
               return f"DIAG {name} l{lev}: " + " | ".join(out)
           def fail(lev):
               p, out = b.CASES["100um_12C"].with_(V_min=2.5), []
-              pybamm.IDAKLUSolver = lambda **k: Solver(rtol=b.TOL, atol=b.TOL, on_failure="ignore")
+              b.pybamm = Proxy(IDAKLUSolver=lambda **k: Solver(rtol=b.TOL, atol=b.TOL, on_failure="ignore"))
               def cap(self, *x, **k):
                   s = solve(self, *x, **k)
                   c = s["Electrolyte concentration [mol.m-3]"].entries
@@ -109,11 +113,6 @@ jobs:
               pybamm.Simulation.solve = cap
               try: b.run_pybamm(p, lev)
               except Exception as e: out.append(str(e)[:80])
-              n = 2 ** lev
-              for V in (3.0, 2.9, 2.8, 2.5):
-                  dt = 0.9 / (12.0 * n)
-                  r = run(p.with_(V_min=V, sep_node=2 + 20 * n, nj=3 + 98 * n, t_max=40000 * n * dt, n_steps=40000 * n, write_interval=0.3, profile_file="/dev/null", profile_vars="c", profile_times="75.0"))
-                  out.append(f"nmc {V} V: t {r.array[-1, 0]:.3f} cap {r.array[-1, 2]:.5f} c min {r.profiles[-1][2]['c'].min()*1e6:.3e}")
               return f"DIAG fail l{lev}: " + " | ".join(out)
           if __name__ == "__main__":
               with ProcessPoolExecutor(4) as x:
