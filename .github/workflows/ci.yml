@@ -11,12 +11,28 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-15]
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # From Ubuntu's own archive: setup-fortran always adds a Launchpad PPA on Linux, so an outage there fails or hangs CI
+      - name: Install GCC 14 (Linux)
+        if: runner.os == 'Linux'
+        timeout-minutes: 10
+        run: |
+          if ! command -v gfortran-14 || ! command -v g++-14; then
+            sudo apt-get -o Acquire::Retries=3 update -q
+            sudo apt-get -o Acquire::Retries=3 install -y gcc-14 g++-14 gfortran-14
+          fi
+          gfortran-14 --version
+          echo "FC=gfortran-14" >> "$GITHUB_ENV"
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
       - uses: fortran-lang/setup-fortran@v1
+        if: runner.os != 'Linux'
+        timeout-minutes: 15
         with:
           compiler: gcc
           version: 14
@@ -50,16 +66,25 @@ jobs:
       fail-fast: false
       matrix:
         python: ["3.9", "3.10", "3.11", "3.13"]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04   # GitHub has no Python 3.9 for Ubuntu 26.04 (now ubuntu-latest)
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - uses: fortran-lang/setup-fortran@v1
-        with:
-          compiler: gcc
-          version: 14
+      # From Ubuntu's own archive: setup-fortran always adds a Launchpad PPA on Linux, so an outage there fails or hangs CI
+      - name: Install GCC 14 (Linux)
+        timeout-minutes: 10
+        run: |
+          if ! command -v gfortran-14 || ! command -v g++-14; then
+            sudo apt-get -o Acquire::Retries=3 update -q
+            sudo apt-get -o Acquire::Retries=3 install -y gcc-14 g++-14 gfortran-14
+          fi
+          gfortran-14 --version
+          echo "FC=gfortran-14" >> "$GITHUB_ENV"
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
       - name: Install bandsolver and this package
         run: |
           python -m pip install --upgrade pip
@@ -74,6 +99,7 @@ jobs:
 
   windows:
     runs-on: windows-latest
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -83,6 +109,7 @@ jobs:
         with:
           python-version: "3.12"
       - uses: fortran-lang/setup-fortran@v1
+        timeout-minutes: 15
         with:
           compiler: gcc
           version: 13
