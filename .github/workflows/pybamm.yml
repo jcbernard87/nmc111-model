@@ -47,6 +47,26 @@ jobs:
       - name: Table and plot
         if: always()
         run: python -m benchmarks.pybamm_dfn pybamm.png
+      - name: Explore (temporary)
+        if: always()
+        run: |
+          cat > scan.py <<'P'
+          from concurrent.futures import ProcessPoolExecutor
+          from benchmarks.pybamm_dfn import run_nmc, run_pybamm
+          from nmc_model.uniform.params import Params
+          def one(a):
+              f, L, c = a
+              try:
+                  r = f(Params(mode="corrected", L_cath_um=L, C_rate=c), 0)
+                  return f"SCAN {f.__name__} {L} um {c}C capacity {r.capacity:.5f} c_e {r.c_e.min():.2e}..{r.c_e.max():.2e}"
+              except Exception as e:
+                  return f"SCAN {f.__name__} {L} um {c}C {type(e).__name__}: {e}"
+          if __name__ == "__main__":
+              jobs = [(f, L, c) for f in (run_nmc, run_pybamm) for L in (24.0, 100.0) for c in (3.0, 5.0, 7.0, 10.0, 15.0)]
+              with ProcessPoolExecutor(4) as x:
+                  print("\n".join(x.map(one, jobs)))
+          P
+          PYTHONPATH=. python scan.py
       - uses: actions/upload-artifact@v4
         if: always()
         with:
