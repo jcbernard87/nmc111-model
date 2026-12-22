@@ -1,6 +1,6 @@
 # Validation
 
-Measured on macOS arm64 (gfortran 14.2, Apple clang 16, Python 3.13, numpy 2.5, bandsolver 0.1.2) on 2026-09-29. The public checks (`pytest tests`) recompute everything, and no results are stored in the repository.
+Measured on macOS arm64 (gfortran 14.2, Apple clang 16, Python 3.13, numpy 2.5, bandsolver 0.1.2) on 2026-09-29, except section 3: measured on 2026-12-22 on GitHub Actions (Ubuntu 24.04, gfortran 14, Python 3.12, bandsolver 0.1.3). The public checks (`pytest tests`) recompute everything, and no results are stored in the repository. The exception is section 3: its tests need PyBaMM, so they run in their own workflow, and its plot is stored.
 
 ## 1. Reproduction of the original programs (private)
 
@@ -42,6 +42,39 @@ Both models' corrected mode uses the log variables and exponential-fitting fluxe
 
 A 1C discharge of the agglomerate model with 30 electrode nodes, 10 agglomerate nodes and 10 s steps takes about 0.4 s in Fortran or C++ and 1.5 s in Python.
 
-## 3. Not covered yet
+## 3. Comparison with PyBaMM (public, `tests/test_pybamm.py`)
+
+The uniform-particle corrected model and [PyBaMM](https://pybamm.org) 26.12.1.0's half-cell Doyle-Fuller-Newman model (`working electrode: positive`, `particle: uniform profile`) solve the same equations with independent code, discretizations (box method and finite volumes) and time integrators (backward Euler and SUNDIALS IDA). [`benchmarks/pybamm_dfn.py`](../benchmarks/pybamm_dfn.py) runs both on the same cell. A [workflow](../.github/workflows/pybamm.yml) repeats the comparison weekly and on pull requests that change the model.
+
+| Case | Capacity [equivalents] | PyBaMM − nmc111-model | Max \|ΔV\| | Mean \|ΔV\| | Max \|Δc\|/c_bulk | Max \|ΔV\| one level coarser | nmc111-model's own change | PyBaMM's own change |
+|---|---|---|---|---|---|---|---|---|
+| 24 µm, 0.5C | 0.54979 | −1 × 10⁻⁶ | 2.6 µV | 0.6 µV | 5 × 10⁻⁶ | 0.3 µV | 0.2 µV | 2.6 µV |
+| 24 µm, 1C | 0.54979 | −6 × 10⁻⁷ | 1.3 µV | 0.3 µV | 3 × 10⁻⁶ | 0.3 µV | 0.2 µV | 1.4 µV |
+| 24 µm, 2C | 0.54979 | −3 × 10⁻⁷ | 0.7 µV | 0.1 µV | 2 × 10⁻⁶ | 0.4 µV | 0.2 µV | 0.9 µV |
+| 24 µm, 5C | 0.54979 | +1 × 10⁻⁷ | 2.8 µV | 0.2 µV | 8 × 10⁻⁷ | 6.4 µV | 3.7 µV | 0.7 µV |
+| 100 µm, 12C, to 3.0 V | 0.44871 | −6 × 10⁻⁶ | 15.3 µV | 2.6 µV | 4 × 10⁻⁵ | 44.6 µV | 33.0 µV | 3.7 µV |
+
+Voltages are compared at equal charge from 2 % to 95 % of the capacity, concentration profiles after 900 s divided by the C-rate. That is before the electrolyte runs out in the 100 µm case, so depletion is checked through the voltage and capacity only. "Own change" is the largest voltage change when a code's mesh (and nmc111-model's time step) is refined from half the final resolution. The tests require the codes to agree within 5 µV (24 µm) and 0.1 mV (100 µm), each code's own change to be below 0.1 mV, capacities within 10⁻³ equivalents and concentrations within 10⁻³ c_bulk.
+
+- **At 5C and 12C, what remains is nmc111-model's discretization error.** The difference is smaller than nmc111-model's own change, larger than PyBaMM's, and falls by half or more with one refinement.
+- **From 0.5C to 2C, what remains is PyBaMM's scatter.** The difference is about as large as PyBaMM's own change or smaller, and does not fall with refinement, while nmc111-model changes by 0.2 µV. At these rates PyBaMM's capacity moves up and down by up to 2 × 10⁻⁶ equivalents from one mesh to the next, equally at solver tolerances of 10⁻⁶ and 10⁻⁷; the reason is not known.
+- **The 100 µm case tests electrolyte transport.** At 12C it delivers 82 % of the 24 µm cell's capacity (90 % at 10C), because the electrolyte runs out at the back of the cathode. The rate is chosen for that, not as a practical one. This case ends at 3.0 V instead of 2.5 V: PyBaMM's solver fails near 2.76 V, where the salt there is down to about 2 × 10⁻⁵ c_bulk. nmc111-model, which solves for ln c, continues to 2.5 V.
+- **The comparison detects a transport defect.** Building PyBaMM's separator transport with the cathode's porosity, a defect like D-2, shifts the 1C voltage by 555 µV.
+
+**Mapping.** Both codes get the same OCP (the Redlich-Kister polynomial and the ideal logarithmic term), exchange currents, capacity, effective transport and RT/F; `test_mapping_*` checks each against nmc111-model's own functions. PyBaMM's temperature is set so that its RT/F equals nmc111-model's rounded constants. Its electrolyte potential is measured against a lithium reference and nmc111-model's is electrostatic (D-16); the cell voltages are the same because c_Li,ref = c_bulk. PyBaMM's solver tolerance is 10⁻⁷: at 10⁻⁸ it fails on the finer meshes, and where both finish the voltages differ by at most 0.3 µV. Five of PyBaMM's defaults are changed:
+
+| PyBaMM default | Here |
+|---|---|
+| A film resistance on the lithium foil | set to zero |
+| Extra terms added to the OCP near θ = 0 and 1 | subtracted from the OCP passed in |
+| Powers of solution variables smoothed below 10⁻³ | exchange currents written with exp and log, which are not smoothed |
+| Conductivity averaged arithmetically onto the face between separator and cathode, which makes the voltage first order in the mesh | harmonic mean, second order (`"harmonic flux coefficients"`); with the default the largest difference is 4.7 to 12.8 µV from 1C to 5C and 74.9 µV in the 100 µm case |
+| Conductivity held constant below 10 mol/m³ | limit lowered to 10⁻³ mol/m³ (changes the 100 µm case by 1 µV and 1 × 10⁻⁵ equivalents) |
+
+![Voltage curves of both codes and their difference](pybamm.png)
+
+The comparison covers the corrected mode with uniform particles at constant current. It says nothing about parameter values, the crystal and agglomerate models, or experiments.
+
+## 4. Not covered yet
 
 - Comparison with experimental data. This is done privately and is never published with the repository.

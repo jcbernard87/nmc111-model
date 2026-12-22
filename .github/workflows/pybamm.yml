@@ -16,7 +16,6 @@ on:
 
 jobs:
   compare:
-    if: false      # temporary
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -53,71 +52,3 @@ jobs:
         with:
           name: pybamm-plot
           path: pybamm.png
-
-  diagnose:      # temporary
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      PYBAMM_DISABLE_TELEMETRY: "true"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install GCC 14
-        timeout-minutes: 10
-        run: |
-          if ! command -v gfortran-14 || ! command -v g++-14; then
-            sudo apt-get -o Acquire::Retries=3 update -q
-            sudo apt-get -o Acquire::Retries=3 install -y gcc-14 g++-14 gfortran-14
-          fi
-          echo "FC=gfortran-14" >> "$GITHUB_ENV"
-          echo "CC=gcc-14" >> "$GITHUB_ENV"
-          echo "CXX=g++-14" >> "$GITHUB_ENV"
-      - name: Install bandsolver, PyBaMM and this package
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install "bandsolver @ git+https://github.com/jcbernard87/bandsolver@v0.1.3"
-          python -m pip install -e ".[test,benchmark]" pytest-xdist ruff
-      - name: Diagnose
-        run: |
-          cat > diag.py <<'P'
-          import math
-          import numpy as np, pybamm
-          import benchmarks.pybamm_dfn as b
-          from concurrent.futures import ProcessPoolExecutor
-          FV, Solver, solve = pybamm.FiniteVolume, pybamm.IDAKLUSolver, pybamm.Simulation.solve
-          class Proxy:
-              """pybamm as the benchmark sees it, with some names replaced; PyBaMM itself is untouched."""
-              def __init__(self, **k): self.__dict__.update(k)
-              def __getattr__(self, name): return getattr(pybamm, name)
-          def ablate(name):
-              p, lev, out = b.CASES[name], b.LEVELS[name][1], []
-              nmc, ref = b.run_nmc(p, lev), b.run_pybamm(p, lev)
-              b.pybamm = Proxy(FiniteVolume=lambda *a: FV())
-              r = b.run_pybamm(p, lev); b.pybamm = pybamm
-              out.append(f"arithmetic: vs nmc {b.compare(nmc, r).max_dv*1e6:.1f} uV (harmonic {b.compare(nmc, ref).max_dv*1e6:.1f})")
-              b.KAPPA_FLOOR = 10.0; r = b.run_pybamm(p, lev); b.KAPPA_FLOOR = 1e-3
-              d = b.compare(ref, r); out.append(f"floor 10: moves {d.max_dv*1e6:.2f} uV, {d.d_capacity:+.1e}")
-              return f"DIAG {name} l{lev}: " + " | ".join(out)
-          def fail(lev):
-              p, out = b.CASES["100um_12C"].with_(V_min=2.5), []
-              b.pybamm = Proxy(IDAKLUSolver=lambda **k: Solver(rtol=b.TOL, atol=b.TOL, on_failure="ignore"))
-              def cap(self, *x, **k):
-                  s = solve(self, *x, **k)
-                  c = s["Electrolyte concentration [mol.m-3]"].entries
-                  th = s["Positive particle surface stoichiometry"].entries.reshape(-1, len(s.t))
-                  for i in (-200, -20, -5, -1):
-                      out.append(f"t {s.t[i]:.3f} V {s['Voltage [V]'].entries[i]:.4f} c min {c[:, i].min():.3e} at cell {c[:, i].argmin()} 1-th {1-th[:, i].max():.2e}")
-                  return s
-              pybamm.Simulation.solve = cap
-              try: b.run_pybamm(p, lev)
-              except Exception as e: out.append(str(e)[:80])
-              return f"DIAG fail l{lev}: " + " | ".join(out)
-          if __name__ == "__main__":
-              with ProcessPoolExecutor(4) as x:
-                  a, f = x.map(ablate, b.CASES), x.map(fail, (0, 1, 2))
-                  for s in f: print(s, flush=True)
-                  for s in a: print(s, flush=True)
-          P
-          PYTHONPATH=. python diag.py

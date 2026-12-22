@@ -196,7 +196,8 @@ def compare(a: Curve, b: Curve, c_bulk: float = 1.0e-3) -> Comparison:
 
 
 CASES = {f"24um_{c:g}C": Params(mode="corrected", C_rate=c) for c in (0.5, 1.0, 2.0, 5.0)}
-# Limited by the electrolyte. It ends at 3.0 V because PyBaMM's solver fails a little below, at every tolerance.
+# Limited by the electrolyte. It ends at 3.0 V because PyBaMM's solver fails near 2.76 V, where the salt at the back of
+# the cathode is down to about 2e-5 c_bulk.
 CASES["100um_12C"] = Params(mode="corrected", L_cath_um=100.0, C_rate=12.0, V_min=3.0)
 LEVELS = {name: (1, 2) for name in CASES}      # the two finest refinements of each case; the finest are compared
 LEVELS["24um_5C"] = LEVELS["100um_12C"] = (2, 3)
