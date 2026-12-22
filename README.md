@@ -93,7 +93,7 @@ The models are ports of the author's PhD research code. The port was checked for
 cmake --build build && python -m pytest
 ```
 
-The public tests compute everything they need. They cover cross-language agreement, an independent residual, the Jacobian, conservation of lithium and salt on both scales, equilibrium, time and mesh convergence, and protocols. With `pip install -e ".[test,benchmark]"` (Python 3.11 or later) they also compare the uniform-particle model with [PyBaMM](https://pybamm.org)'s half-cell DFN, which adds several minutes: from 2 % to 95 % of the capacity the voltages agree within 0.02 mV ([docs/validation.md](docs/validation.md), section 3). The tests in `private_checks/` compare against the original programs and their archived runs. They run only when `NMC_ORACLE_DIR` points at that material, which is not distributed.
+The public tests compute everything they need. They cover cross-language agreement, an independent residual, the Jacobian, conservation of lithium and salt on both scales, equilibrium, time and mesh convergence, and protocols. With `pip install -e ".[test,benchmark]"` (Python 3.11 or later) they also compare the uniform-particle model with [PyBaMM](https://pybamm.org)'s half-cell DFN, which takes about 10 minutes on four cores (`-n 4` with pytest-xdist): from 2 % to 95 % of the capacity the voltages agree within 0.02 mV ([docs/validation.md](docs/validation.md), section 3). The tests in `private_checks/` compare against the original programs and their archived runs. They run only when `NMC_ORACLE_DIR` points at that material, which is not distributed.
 
 ## License and citation
 

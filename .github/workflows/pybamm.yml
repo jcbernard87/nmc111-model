@@ -16,7 +16,6 @@ on:
 
 jobs:
   compare:
-    if: false      # temporary
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -53,48 +52,3 @@ jobs:
         with:
           name: pybamm-plot
           path: pybamm.png
-
-  diagnose:      # temporary
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    env:
-      PYBAMM_DISABLE_TELEMETRY: "true"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-      - name: Install GCC 14
-        timeout-minutes: 10
-        run: |
-          if ! command -v gfortran-14 || ! command -v g++-14; then
-            sudo apt-get -o Acquire::Retries=3 update -q
-            sudo apt-get -o Acquire::Retries=3 install -y gcc-14 g++-14 gfortran-14
-          fi
-          echo "FC=gfortran-14" >> "$GITHUB_ENV"
-          echo "CC=gcc-14" >> "$GITHUB_ENV"
-          echo "CXX=g++-14" >> "$GITHUB_ENV"
-      - name: Install bandsolver, PyBaMM and this package
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install "bandsolver @ git+https://github.com/jcbernard87/bandsolver@v0.1.3"
-          python -m pip install -e ".[test,benchmark]" pytest-xdist ruff
-      - name: Diagnose
-        run: |
-          cat > diag.py <<'P'
-          import benchmarks.pybamm_dfn as b
-          from concurrent.futures import ProcessPoolExecutor
-          def one(a):
-              s, lev = a
-              p = b.CASES["24um_0.5C"].with_(sigma=s)
-              pb = b.run_pybamm(p, lev)
-              line = f"DIAG sigma {s} l{lev}: PyBaMM {pb.capacity:.9f}"
-              if lev < 3:
-                  nmc = b.run_nmc(p, lev); d = b.compare(nmc, pb)
-                  line += f" nmc {nmc.capacity:.9f} diff {d.d_capacity:+.2e} max dV {d.max_dv*1e6:.2f} mean {d.mean_dv*1e6:.2f} uV"
-              return line
-          if __name__ == "__main__":
-              with ProcessPoolExecutor(4) as x:
-                  for s in x.map(one, [(s, n) for n in (2, 1, 0, 3) for s in (1.0, 0.1, 0.03, 0.01)]): print(s, flush=True)
-          P
-          PYTHONPATH=. python diag.py
