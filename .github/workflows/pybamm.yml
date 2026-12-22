@@ -81,36 +81,24 @@ jobs:
       - name: Diagnose
         run: |
           cat > diag.py <<'P'
-          import sys, time
-          import numpy as np, pybamm
           import benchmarks.pybamm_dfn as b
           from concurrent.futures import ProcessPoolExecutor
-          VAR = {"base": (1e-8, {}), "suppress": (1e-8, {"suppress_algebraic_error": True}), "tol1e-7": (1e-7, {}),
-                 "tol1e-6": (1e-6, {}), "tol1e-9": (1e-9, {}), "order2": (1e-8, {"max_order_bdf": 2})}
-          Solver, solve = pybamm.IDAKLUSolver, pybamm.Simulation.solve
           def one(a):
-              name, L, C, lev = a
-              tol, opt = VAR[name]
-              out = []
-              pybamm.IDAKLUSolver = lambda **k: Solver(rtol=tol, atol=tol, options=opt, on_failure="ignore")
-              def cap(self, *x, **k):
-                  k.pop("t_interp", None)
-                  s = solve(self, *x, **k)
-                  th = s["Positive particle surface stoichiometry"].entries
-                  th = th.reshape(-1, th.shape[-1])
-                  v = s["Voltage [V]"].entries
-                  out.append(f"{s.termination} steps {len(s.t)} t {s.t[-1]:.6f} dt {np.diff(s.t[-4:])} V {v[-3:]} 1-th min {1-th[:,-1].max():.2e} max {1-th[:,-1].min():.2e} mid-t {s.t[len(s.t)//2]:.3f}")
-                  return s
-              pybamm.Simulation.solve = cap
-              t0 = time.time()
-              try:
-                  r = b.run_pybamm(b.BASE.with_(L_cath_um=L, C_rate=C), lev); res = f"OK {r.capacity:.7f}"
-              except Exception as e:
-                  res = f"{type(e).__name__} {str(e)[:120]}"
-              return f"DIAG {name} {L} um {C}C l{lev} [{time.time()-t0:.0f} s] {res} || {' '.join(out)}"
+              L, C, V, lev = a
+              p, r, out = b.BASE.with_(L_cath_um=L, C_rate=C, V_min=V), {}, []
+              for tol in (1e-6, 1e-7, 1e-8):
+                  b.TOL = tol
+                  try:
+                      r[tol] = b.run_pybamm(p, lev); out.append(f"{tol:g} OK {r[tol].capacity:.7f}")
+                  except Exception as e:
+                      out.append(f"{tol:g} {type(e).__name__} {str(e)[:60]}")
+              for tol in (1e-6, 1e-8):
+                  if tol in r and 1e-7 in r:
+                      out.append(f"max dV {tol:g} vs 1e-7: {b.compare(r[1e-7], r[tol]).max_dv*1e6:.3f} uV")
+              return f"DIAG {L} um {C}C {V} V l{lev}: " + " | ".join(out)
           if __name__ == "__main__":
-              cases = [(24.0, 0.5, 1), (24.0, 0.5, 2), (24.0, 5.0, 3), (100.0, 12.0, 2), (100.0, 15.0, 1)]
-              jobs = [(v, *c) for c in cases for v in VAR]
+              jobs = [(24.0, C, V, n) for V in (3.0, 2.5) for C in (0.5, 1.0, 2.0, 5.0) for n in (1, 2, 3)]
+              jobs += [(100.0, 12.0, V, n) for V in (3.0, 2.5) for n in (1, 2, 3)]
               with ProcessPoolExecutor(4) as x:
                   for s in x.map(one, jobs): print(s, flush=True)
           P

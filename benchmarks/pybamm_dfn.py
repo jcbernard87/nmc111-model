@@ -29,6 +29,7 @@ from nmc_model.uniform.simulate import run  # noqa: E402
 OPTIONS = {"working electrode": "positive", "particle": "uniform profile"}
 # PyBaMM holds the conductivity constant below 10 mol/m3, a concentration the depleted 100 um cell goes below
 KAPPA_FLOOR = 1.0e-3      # [mol/m3]
+TOL = 1e-7      # of PyBaMM's solver; at 1e-8 its steps shrink to nothing on the finer meshes
 
 
 @contextmanager
@@ -164,7 +165,7 @@ def run_pybamm(p: Params, refine: int, t_end: Optional[float] = None, overrides:
                "macroscale": pybamm.FiniteVolume({"harmonic flux coefficients": True})}
     sim = pybamm.Simulation(model, parameter_values=pv, spatial_methods=methods,
                             var_pts={"x_n": 5, "x_s": 20 * n, "x_p": 78 * n, "r_n": 5, "r_p": 5},
-                            solver=pybamm.IDAKLUSolver(rtol=1e-8, atol=1e-8))
+                            solver=pybamm.IDAKLUSolver(rtol=TOL, atol=TOL))
     t_max = 1.1 * 3600.0 / p.C_rate if t_end is None else t_end
     sol = sim.solve([0.0, t_max], t_interp=np.linspace(0.0, t_max, 2201))
     if "Minimum voltage" not in str(sol.termination):
