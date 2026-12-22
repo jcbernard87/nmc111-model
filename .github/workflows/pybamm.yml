@@ -81,25 +81,44 @@ jobs:
       - name: Diagnose
         run: |
           cat > diag.py <<'P'
+          import math
+          import numpy as np, pybamm
           import benchmarks.pybamm_dfn as b
+          from nmc_model.uniform.simulate import run
           from concurrent.futures import ProcessPoolExecutor
-          def one(a):
-              L, C, V, lev = a
-              p, r, out = b.BASE.with_(L_cath_um=L, C_rate=C, V_min=V), {}, []
-              for tol in (1e-6, 1e-7, 1e-8):
-                  b.TOL = tol
-                  try:
-                      r[tol] = b.run_pybamm(p, lev); out.append(f"{tol:g} OK {r[tol].capacity:.7f}")
-                  except Exception as e:
-                      out.append(f"{tol:g} {type(e).__name__} {str(e)[:60]}")
-              for tol in (1e-6, 1e-8):
-                  if tol in r and 1e-7 in r:
-                      out.append(f"max dV {tol:g} vs 1e-7: {b.compare(r[1e-7], r[tol]).max_dv*1e6:.3f} uV")
-              return f"DIAG {L} um {C}C {V} V l{lev}: " + " | ".join(out)
+          FV, Solver, solve = pybamm.FiniteVolume, pybamm.IDAKLUSolver, pybamm.Simulation.solve
+          def ablate(name):
+              p, lev, out = b.CASES[name], b.LEVELS[name][1], []
+              nmc, ref = b.run_nmc(p, lev), b.run_pybamm(p, lev)
+              pybamm.FiniteVolume = lambda *a: FV()
+              r = b.run_pybamm(p, lev); pybamm.FiniteVolume = FV
+              out.append(f"arithmetic: vs nmc {b.compare(nmc, r).max_dv*1e6:.1f} uV (harmonic {b.compare(nmc, ref).max_dv*1e6:.1f})")
+              b.KAPPA_FLOOR = 10.0; r = b.run_pybamm(p, lev); b.KAPPA_FLOOR = 1e-3
+              d = b.compare(ref, r); out.append(f"floor 10: moves {d.max_dv*1e6:.2f} uV, {d.d_capacity:+.1e}")
+              return f"DIAG {name} l{lev}: " + " | ".join(out)
+          def fail(lev):
+              p, out = b.CASES["100um_12C"].with_(V_min=2.5), []
+              pybamm.IDAKLUSolver = lambda **k: Solver(rtol=b.TOL, atol=b.TOL, on_failure="ignore")
+              def cap(self, *x, **k):
+                  s = solve(self, *x, **k)
+                  c = s["Electrolyte concentration [mol.m-3]"].entries
+                  th = s["Positive particle surface stoichiometry"].entries.reshape(-1, len(s.t))
+                  for i in (-200, -20, -5, -1):
+                      out.append(f"t {s.t[i]:.3f} V {s['Voltage [V]'].entries[i]:.4f} c min {c[:, i].min():.3e} at cell {c[:, i].argmin()} 1-th {1-th[:, i].max():.2e}")
+                  return s
+              pybamm.Simulation.solve = cap
+              try: b.run_pybamm(p, lev)
+              except Exception as e: out.append(str(e)[:80])
+              n = 2 ** lev
+              for V in (3.0, 2.9, 2.8, 2.5):
+                  dt = 0.9 / (12.0 * n)
+                  r = run(p.with_(V_min=V, sep_node=2 + 20 * n, nj=3 + 98 * n, t_max=40000 * n * dt, n_steps=40000 * n, write_interval=0.3, profile_file="/dev/null", profile_vars="c", profile_times="75.0"))
+                  out.append(f"nmc {V} V: t {r.array[-1, 0]:.3f} cap {r.array[-1, 2]:.5f} c min {r.profiles[-1][2]['c'].min()*1e6:.3e}")
+              return f"DIAG fail l{lev}: " + " | ".join(out)
           if __name__ == "__main__":
-              jobs = [(24.0, C, V, n) for V in (3.0, 2.5) for C in (0.5, 1.0, 2.0, 5.0) for n in (1, 2, 3)]
-              jobs += [(100.0, 12.0, V, n) for V in (3.0, 2.5) for n in (1, 2, 3)]
               with ProcessPoolExecutor(4) as x:
-                  for s in x.map(one, jobs): print(s, flush=True)
+                  a, f = x.map(ablate, b.CASES), x.map(fail, (0, 1, 2))
+                  for s in f: print(s, flush=True)
+                  for s in a: print(s, flush=True)
           P
           PYTHONPATH=. python diag.py

@@ -195,11 +195,9 @@ def compare(a: Curve, b: Curve, c_bulk: float = 1.0e-3) -> Comparison:
     return Comparison(float(dv.max()), float(dv.mean()), b.capacity - a.capacity, float(np.abs(dc).max()) / c_bulk)
 
 
-# The discharges end at 3.0 V. Down to the model's default 2.5 V, the particles would fill to within 1e-8 to 1e-11 of
-# theta = 1: no more capacity, but a vacancy fraction that PyBaMM, which solves for theta itself, cannot resolve.
-BASE = Params(mode="corrected", V_min=3.0)
-CASES = {f"24um_{c:g}C": BASE.with_(C_rate=c) for c in (0.5, 1.0, 2.0, 5.0)}
-CASES["100um_12C"] = BASE.with_(L_cath_um=100.0, C_rate=12.0)      # limited by the electrolyte
+CASES = {f"24um_{c:g}C": Params(mode="corrected", C_rate=c) for c in (0.5, 1.0, 2.0, 5.0)}
+# Limited by the electrolyte. It ends at 3.0 V because PyBaMM's solver fails a little below, at every tolerance.
+CASES["100um_12C"] = Params(mode="corrected", L_cath_um=100.0, C_rate=12.0, V_min=3.0)
 LEVELS = {name: (1, 2) for name in CASES}      # the two finest refinements of each case; the finest are compared
 LEVELS["24um_5C"] = LEVELS["100um_12C"] = (2, 3)
 
@@ -233,7 +231,7 @@ def main(plot: str = "pybamm.png") -> None:
         q, dv = voltage_difference(a, b)
         low.plot(q, dv * 1e6, color=f"C{i}")
     top.set(ylabel="Voltage [V]", title="Lines: nmc111-model. Circles: PyBaMM DFN")
-    top.legend(loc="center", bbox_to_anchor=(0.45, 0.4), ncols=3)
+    top.legend(loc="lower left", ncols=3)
     low.set(xlabel="Electrons per formula unit", ylabel="PyBaMM − nmc111-model [µV]")
     fig.savefig(plot, dpi=130)
     p = CASES["24um_1C"]
