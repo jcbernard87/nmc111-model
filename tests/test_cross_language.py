@@ -11,6 +11,7 @@ import pytest
 
 from nmc_model.agglomerate import AggParams
 from nmc_model.agglomerate_corrected import run_corrected
+from nmc_model.uniform.namelist import from_dict
 from nmc_model.uniform.params import Params
 from nmc_model.uniform.simulate import run as run_uniform
 
@@ -172,6 +173,36 @@ def test_cv_hold_after_a_discharge_proceeds_in_sub_steps(fortran_exe, cpp_exe, r
     tok = out.read_text().splitlines()[-1].split()
     assert float(tok[2]) == pytest.approx(4.2, abs=1e-6)                               # voltage held
     assert abs(float(tok[7])) <= 0.05 * Params(mode="corrected").i_1C * 1e3 * (1 + 1e-9)  # current at the limit
+
+
+# ------------------------------------------------------------------ faithful mode: charge and zero current
+def _faithful(C_rate):
+    """300 s from half-full particles (a charge needs lithium to remove), with generic sigma and k_rxn."""
+    return {"active": {"sigma": 0.1, "k_rxn": 2.5e-6}, "numerics": {"mode": "faithful"},
+            "operation": {"c_rate": C_rate, "t_max": 300.0, "n_steps": 300, "cs_init": 0.01}}
+
+
+@pytest.mark.parametrize("C_rate, state, voltage", [(-1.0, "C", np.nan), (0.0, "D", np.inf)])
+def test_faithful_charge_and_zero_current(C_rate, state, voltage):
+    """The original takes ln(I/i0) of the foil's current (D-12): NaN on charge, infinite at zero current. Python
+    stopped with "math domain error" on the first row."""
+    r = run_uniform(from_dict(_faithful(C_rate))[0])
+    assert r.steps == 300 and {row[0] for row in r.rows} == {state}
+    np.testing.assert_array_equal(r.array[:, 1], voltage)
+    assert np.isfinite(r.array[:, 5]).all()                   # the electrolyte at the foil
+
+
+@pytest.mark.parametrize("which", ["fortran", "cpp"])
+@pytest.mark.parametrize("C_rate", [-1.0, 0.0])
+def test_faithful_charge_and_zero_current_match_python(request, run_native, tmp_path, which, C_rate):
+    groups = _faithful(C_rate)
+    out = run_native(request.getfixturevalue(f"{which}_exe"), groups, name=f"{which}.txt")
+    p_out = tmp_path / "py.txt"
+    run_uniform(from_dict(groups)[0]).write(p_out)
+    sn, vn = read(out)
+    sp, vp = read(p_out)
+    assert sn == sp and vn.shape == vp.shape
+    np.testing.assert_allclose(vn, vp, rtol=2e-5, atol=1e-9, equal_nan=True)
 
 
 def test_a_run_from_theta_one_half(fortran_exe, cpp_exe, run_native, tmp_path):
