@@ -10,12 +10,14 @@ program uses an equivalent parser. Supported syntax:
     /
 
 Values are integers, reals (e/E/d/D exponents), quoted strings, or .true./.false.
-Names are case-insensitive. Arrays and repeat counts are not supported.
+Names are case-insensitive. Arrays and repeat counts are not supported. Anything else in the file is an error.
 """
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import fields
+from numbers import Integral, Real
 
 from .params import Params, f32
 
@@ -36,52 +38,86 @@ GROUPS = {
 # In faithful mode, values read from the input file for these names are rounded to float32.
 FAITHFUL_F32 = {"R", "c_bulk", "Q_th", "M", "rho", "phi1_init", "eps_sep", "eps_AM", "tau_sep", "C_rate"}
 
-_TOKEN = re.compile(r"""\s*(?:'([^']*)'|"([^"]*)"|([^,\s/=]+))""")
+_GROUP = re.compile(r"""\s*&(\w*)((?:'[^']*'|"[^"]*"|[^&/'"])*)(/?)""")   # a '/' inside quotes is text
+_ENTRY = re.compile(r"""[\s,]*(\w+)\s*=\s*('[^']*'|"[^"]*"|[^\s,='"]+)(?=[\s,]|$)""")
 
 
-def _strip_comment(line: str) -> str:
-    out, quote = [], None
-    for ch in line:
-        if quote:
+def _strip_comments(text: str) -> str:
+    out, quote, comment = [], None, False
+    for ch in text:
+        if comment:
+            comment = ch != "\n"
+        elif quote:
             if ch == quote:
                 quote = None
         elif ch in "'\"":
             quote = ch
         elif ch == "!":
-            break
-        out.append(ch)
+            comment = True
+        if not comment:
+            out.append(ch)
     return "".join(out)
 
 
-def _value(text: str, quoted: bool):
-    if quoted:
-        return text
-    low = text.lower()
+def _value(raw: str):
+    if raw[0] in "'\"":
+        return raw[1:-1]
+    low = raw.lower()
     if low in (".true.", "t", ".t."):
         return True
     if low in (".false.", "f", ".f."):
         return False
+    if "_" in raw:                       # Python's 1_000 is no Fortran number
+        raise ValueError
     try:
-        return int(text)
+        return int(raw)
     except ValueError:
         return float(low.replace("d", "e"))
 
 
 def parse(text: str) -> dict:
-    """Parse namelist text into {group: {name: value}} with lower-case keys."""
-    body = "\n".join(_strip_comment(l) for l in text.splitlines())
+    """Parse namelist text into {group: {name: value}} with lower-case keys. Anything but closed groups of
+    `name = value` entries is an error."""
+    body = _strip_comments(text)
     out: dict = {}
-    for m in re.finditer(r"&(\w+)((?:'[^']*'|\"[^\"]*\"|[^/'\"])*)/", body):   # a '/' inside quotes is text
+    pos = 0
+    while m := _GROUP.match(body, pos):
+        pos = m.end()
         group, content = m.group(1).lower(), m.group(2)
-        entries = {}
-        for part in re.finditer(r"(\w+)\s*=\s*('[^']*'|\"[^\"]*\"|[^,\s/]+)", content):
-            name, raw = part.group(1).lower(), part.group(2)
-            quoted = raw[:1] in "'\""
-            entries[name] = _value(raw[1:-1] if quoted else raw, quoted)
         if group in out:
             raise ValueError(f"namelist group &{group} appears twice")
+        if not m.group(3):
+            raise ValueError(f"namelist group &{group} has no closing /")
+        entries, last, at = {}, f"&{group}", 0
+        while e := _ENTRY.match(content, at):
+            at = e.end()
+            last = e.group(1).lower()
+            if last in entries:
+                raise ValueError(f"'{last}' appears twice in &{group}")
+            try:
+                entries[last] = _value(e.group(2))
+            except ValueError:
+                raise ValueError(f"'{last}' in &{group}: cannot read {e.group(2)}") from None
+        if rest := content[at:].strip(" ,\t\r\n"):
+            raise ValueError(f"&{group}: expected name = value after {last}, got {rest.splitlines()[0]!r}")
         out[group] = entries
+    if rest := body[pos:].strip():
+        raise ValueError(f"text outside a namelist group: {rest.splitlines()[0]!r}")
     return out
+
+
+def typed(val, kind, name: str):
+    """val as a setting of type kind. Another type is an error: int() would cut 50.7, and bool('false') is True."""
+    kind = getattr(kind, "__name__", kind)
+    number = isinstance(val, Real) and not isinstance(val, bool)
+    ok, what, convert = {
+        "int": (number and isinstance(val, Integral), "an integer", int),
+        "str": (isinstance(val, str), "a quoted string", str),
+        "bool": (isinstance(val, bool), ".true. or .false.", bool),
+    }.get(kind, (number and math.isfinite(val), "a finite number", float))
+    if not ok:
+        raise ValueError(f"'{name}' must be {what}, got {val!r}")
+    return convert(val)
 
 
 def load(path) -> tuple[Params, dict]:
@@ -101,16 +137,13 @@ def from_dict(data: dict) -> tuple[Params, dict]:
             if key not in known[group]:
                 raise ValueError(f"unknown name {key!r} in &{group}")
             name = known[group][key]
-            (extra if name == "file" else values)[name] = val
+            if name == "file":
+                extra[name] = typed(val, str, name)
+            else:
+                values[name] = val
     mode = values.pop("mode", "faithful")
     types = {f.name: f.type for f in fields(Params)}
-    for name, val in list(values.items()):
-        if types[name] in ("int", int):
-            values[name] = int(val)
-        elif types[name] in ("str", str):
-            values[name] = str(val)
-        else:
-            values[name] = float(val)
+    values = {name: typed(val, types[name], name) for name, val in values.items()}
     if mode == "faithful":
         if "k_rxn" not in values or "sigma" not in values:
             raise ValueError("faithful runs need k_rxn and sigma (the original's fitted values are not distributed)")

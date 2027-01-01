@@ -23,6 +23,7 @@ program nmc
 
     ! ---------------- parameters (defaults = original research code) ----------------
     character(len=16) :: particle_model = 'uniform'    ! 'uniform', 'crystal' or 'agglomerate'
+    character(len=:), allocatable :: given_names       ! every name in the input file, between blanks
     character(len=16) :: crystal_shape = 'sphere'      ! crystal model: 'sphere', 'cylinder' or 'slab'
     real(dp) :: D_c = 5.162e-12_dp                     ! crystal model: solid diffusivity [cm2/s] (the original's diff_c)
     integer  :: nj_crystal = 21                        ! crystal model: nodes across a crystal (center and surface included)
@@ -307,7 +308,7 @@ contains
     subroutine parse_protocol()
         !! Parse `steps` (docs/protocol.md) and expand it `cycles` times.
         character(len=len(steps)) :: txt, part
-        character(len=64) :: word, key
+        character(len=64) :: word, key, given     ! given: the step's keys so far, between blanks
         integer :: n1, k, pos, semi, cyc, w0, w1, eqp, ios
         real(dp) :: val
         real(dp), allocatable :: tC(:), tV(:), tT(:), tVmin(:), tVmax(:), tImin(:)
@@ -338,7 +339,7 @@ contains
             if (len_trim(part) == 0) cycle
             k = k + 1
             tC(k) = 0.0_dp; tV(k) = 0.0_dp; tT(k) = -1.0_dp; tVmin(k) = V_min; tVmax(k) = V_max; tImin(k) = -1.0_dp
-            hasC = .false.; hasV = .false.
+            hasC = .false.; hasV = .false.; given = ' '
             w0 = 1
             call next_word(part, w0, w1, word)
             select case (lower(word))
@@ -357,8 +358,12 @@ contains
                 key = lower(word(:eqp-1))
                 word = word(eqp+1:)
                 call fix_exponent(word)
+                val = 0.0_dp
                 read(word, *, iostat=ios) val
-                if (ios /= 0) call proto_error(k, 'bad number '//trim(word))
+                if (ios /= 0 .or. verify(trim(word), '+-.0123456789eE') /= 0 .or. .not. ieee_is_finite(val)) &
+                    call proto_error(k, 'bad number '//trim(word))
+                if (index(given, ' '//trim(key)//' ') > 0) call proto_error(k, trim(key)//' appears twice')
+                given = trim(given)//' '//key
                 select case (tk(k))
                 case (K_CC)
                     select case (key)
@@ -783,7 +788,7 @@ contains
             error stop 2
         end if
         open(newunit=u, file=path, status='old', action='read')
-        call check_groups(u)
+        call check_syntax(u)
         rewind(u); read(u, nml=model, iostat=ios, iomsg=msg);       call check(ios, 'model', msg)
         if (trim(particle_model) == 'agglomerate') call agg_defaults()
         rewind(u); read(u, nml=agglomerate, iostat=ios, iomsg=msg); call check(ios, 'agglomerate', msg)
@@ -796,57 +801,110 @@ contains
         rewind(u); read(u, nml=protocol, iostat=ios, iomsg=msg);    call check(ios, 'protocol', msg)
         rewind(u); read(u, nml=output, iostat=ios, iomsg=msg);      call check(ios, 'output', msg)
         close(u)
+        if (trim(particle_model) == 'agglomerate') call check_agg_settings()
     end subroutine read_input
 
-    subroutine check_groups(u)
-        !! Every &group in the file must be one of the program's namelist groups, and appear once (a misspelled
-        !! group would otherwise be skipped silently, and only the first of two groups with one name read).
+    subroutine check_agg_settings()
+        !! Settings of the other models, or (in corrected mode) of the faithful agglomerate model, are an error.
+        character(len=13), parameter :: other(12) = [character(len=13) :: 'eps_am', 'nj_crystal', 'z_plus', &
+            'z_minus', 'r_p', 'crystal_shape', 'd_c', 'phi2_init', 'n_steps', 'd_agg', 'tortuosity_e', 'time_mod']
+        character(len=:), allocatable :: unused
+        integer :: i
+        unused = ''
+        do i = 1, merge(9, 12, trim(mode) == 'faithful')
+            if (index(given_names, ' '//trim(other(i))//' ') > 0) unused = unused//', '//trim(other(i))
+        end do
+        if (len(unused) > 0) call bad_input('the agglomerate model'// &
+            trim(merge(' in corrected mode', '                  ', trim(mode) /= 'faithful'))//' does not use: '//unused(3:))
+    end subroutine check_agg_settings
+
+    subroutine check_syntax(u)
+        !! The file must hold only closed groups of `name = value` entries: known groups, each once; in a group,
+        !! each name once, with one finite value. NAMELIST input accepts or silently skips most other text.
         integer, intent(in) :: u
         character(len=12), parameter :: known(10) = [character(len=12) :: 'model', 'cell', 'electrolyte', &
             'active', 'constants', 'operation', 'numerics', 'protocol', 'output', 'agglomerate']
-        character(len=1024) :: line
-        character(len=64) :: name
-        character(len=1) :: quote
-        logical :: seen(10)
-        integer :: ios, i, j, g
-        seen = .false.
+        logical :: seen(size(known)), comment
+        character(len=1) :: ch, quote
+        character(len=64) :: group, name                ! the open group; the last name in it
+        character(len=:), allocatable :: word, last     ! the word being read; the word before it
+        character(len=:), allocatable :: names          ! the group's names so far, between blanks
+        integer :: ios, g, nwords                       ! nwords: since the group's start or the last '='
+        real(dp) :: x
+        seen = .false.; comment = .false.; quote = ' '
+        group = ' '; name = ' '; names = ' '; word = ''; last = ''; nwords = 0; given_names = ' '
         rewind(u)
         do
-            read(u, '(A)', iostat=ios) line
-            if (ios /= 0) exit
-            quote = ' '
-            i = 1
-            do while (i <= len_trim(line))
-                if (quote /= ' ') then
-                    if (line(i:i) == quote) quote = ' '
-                else if (line(i:i) == '''' .or. line(i:i) == '"') then
-                    quote = line(i:i)
-                else if (line(i:i) == '!') then
-                    exit
-                else if (line(i:i) == '&') then
-                    j = i + 1
-                    do while (j <= len_trim(line))
-                        if (index('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_', line(j:j)) == 0) exit
-                        j = j + 1
-                    end do
-                    name = lower(line(i+1:j-1))
-                    g = findloc(known, name, 1)
-                    if (g == 0) then
-                        write(error_unit,'(A)') 'unknown namelist group &'//trim(name)
-                        error stop 2
-                    end if
-                    if (seen(g)) then                ! only the first of two would be read
-                        write(error_unit,'(A)') 'namelist group &'//trim(name)//' appears twice'
-                        error stop 2
-                    end if
+            read(u, '(A)', advance='no', iostat=ios) ch
+            if (is_iostat_end(ios)) exit
+            if (is_iostat_eor(ios)) then
+                ch = ' '
+                comment = .false.
+            end if
+            if (comment) cycle
+            if (quote /= ' ') then                      ! quoted text is one word
+                if (ch == quote) quote = ' '
+                cycle
+            end if
+            if (index(' ,=/&!''"'//achar(9)//achar(13), ch) == 0) then
+                word = word//ch
+                cycle
+            end if
+            if (len(word) > 0) then                     ! ch ends a word
+                if (word(1:1) == '&') then
+                    group = lower(word(2:))
+                    g = findloc(known, group, 1)
+                    if (g == 0) call bad_input('unknown namelist group &'//trim(group))
+                    if (seen(g)) call bad_input('namelist group &'//trim(group)//' appears twice')
                     seen(g) = .true.
-                    i = j - 1
+                    name = '&'//group; names = ' '; nwords = 0
+                else
+                    if (group == ' ') call bad_input('text outside a namelist group: '//word)
+                    nwords = nwords + 1
+                    last = word
+                    x = 0
+                    read(word, *, iostat=ios) x
+                    if (ios == 0 .and. .not. ieee_is_finite(x)) &
+                        call bad_input(''''//trim(name)//''' must be a finite number, got '//word)
                 end if
-                i = i + 1
-            end do
+                word = ''
+            end if
+            select case (ch)
+            case ('!')
+                comment = .true.
+            case ('&')
+                if (group /= ' ') call bad_input('namelist group &'//trim(group)//' has no closing /')
+                word = '&'
+            case ('''', '"')
+                if (group == ' ') call bad_input('text outside a namelist group: '//ch)
+                quote = ch
+                nwords = nwords + 1
+            case ('=', '/')
+                if (group == ' ') call bad_input('text outside a namelist group: '//ch)
+                ! since the last '=': its value, and before the next '=' that one's name
+                if (nwords /= merge(0, 1, names == ' ') + merge(1, 0, ch == '=')) &
+                    call bad_input('&'//trim(group)//': expected name = value after '//trim(name))
+                nwords = 0
+                if (ch == '/') then
+                    group = ' '
+                    cycle
+                end if
+                name = lower(last)
+                if (index(names, ' '//trim(name)//' ') > 0) &
+                    call bad_input(''''//trim(name)//''' appears twice in &'//trim(group))
+                names = names//trim(name)//' '
+                given_names = given_names//trim(name)//' '
+            end select
         end do
+        if (group /= ' ' .or. len(word) > 0) call bad_input('namelist group &'//trim(group)//' has no closing /')
         rewind(u)
-    end subroutine check_groups
+    end subroutine check_syntax
+
+    subroutine bad_input(msg)
+        character(len=*), intent(in) :: msg
+        write(error_unit,'(A)') msg
+        error stop 2
+    end subroutine bad_input
 
     subroutine check(ios, group, msg)
         integer, intent(in) :: ios
