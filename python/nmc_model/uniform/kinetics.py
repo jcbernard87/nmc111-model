@@ -66,58 +66,14 @@ def ocp(p: Params, c, cs):
     return u_ref + nernst + _rk(p, th)
 
 
-def ocp_slopes(p: Params, c, cs):
-    """(dU/dc, dU/dcs) for corrected mode."""
-    th = theta(p, cs)
-    rtf = p.R * p.T / p.F
-    x = 2 * th - 1
-    drk = np.zeros_like(th)
-    for k, a in enumerate(_AK):
-        term = 2.0 * (2 * k + 1) * x ** k
-        if k >= 2:
-            term = term - 4.0 * k * (k - 1) * th * (1 - th) * x ** (k - 2)
-        drk = drk + a * term
-    with np.errstate(divide="ignore", invalid="ignore"):
-        du_dth = rtf * (-1.0 / (1.0 - th) - 1.0 / th) + drk
-        return rtf / c, du_dth / (p.mol_vol * _x_max(p))
-
-
-THETA_REG = 1.0e-6   # corrected mode: below this lithiation (or vacancy) fraction, x^alpha is regularized
-
-
-def _power_reg(x, alpha, delta):
-    """x**alpha for x >= delta; below it the C1 quadratic delta**alpha*((2-alpha)u + (alpha-1)u**2), u = x/delta.
-
-    It keeps g(0) = 0 with a finite slope, so Newton's method stays well posed when a particle
-    empties or fills completely (deviation D-13). Returns (g, dg/dx).
-    """
-    x = np.asarray(x, dtype=float)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        u = x / delta
-        lo = x < delta
-        g = np.where(lo, delta ** alpha * ((2.0 - alpha) * u + (alpha - 1.0) * u * u), x ** alpha)
-        dg = np.where(lo, delta ** (alpha - 1.0) * ((2.0 - alpha) + 2.0 * (alpha - 1.0) * u),
-                      alpha * x ** (alpha - 1.0))
-    return g, dg
-
-
 def exchange_current(p: Params, c, cs):
     """i0 = F k c^aa (cs_max - cs)^aa cs^ac [A/cm2]."""
     if p.mode == "faithful":
         with np.errstate(invalid="ignore"):
             i0 = p.F * p.k_rxn * powr(c, p.alpha_a) * powr(cs_max(p) - cs, p.alpha_a) * powr(cs, p.alpha_c)
         return np.asarray(i0, dtype=np.float32).astype(np.float64)
-    return exchange_current_and_slope(p, c, cs)[0]
-
-
-def exchange_current_and_slope(p: Params, c, cs):
-    """Corrected-mode i0 and d(i0)/dcs, with the solid-concentration powers regularized (D-13)."""
-    delta = THETA_REG * cs_max(p)
-    gv, dgv = _power_reg(cs_max(p) - cs, p.alpha_a, delta)
-    gs, dgs = _power_reg(cs, p.alpha_c, delta)
     with np.errstate(invalid="ignore"):
-        pre = p.F * p.k_rxn * (c ** p.alpha_a)
-    return pre * gv * gs, pre * (gs * -dgv + gv * dgs)
+        return p.F * p.k_rxn * (c ** p.alpha_a) * (cs_max(p) - cs) ** p.alpha_a * cs ** p.alpha_c
 
 
 def reaction_rate(p: Params, c, cs, phi1, phi2):
@@ -148,22 +104,6 @@ def reaction_derivatives(p: Params, c, cs, phi1, phi2):
         d_p1 = (f(c, cs, phi1 + h, phi2) - f(c, cs, phi1 - h, phi2)) / (2.0 * h)
         d_p2 = (f(c, cs, phi1, phi2 + h) - f(c, cs, phi1, phi2 - h)) / (2.0 * h)
     return i, d_c, d_cs, d_p1, d_p2
-
-
-def reaction_derivatives_analytic(p: Params, c, cs, phi1, phi2):
-    """Rate and exact derivatives (d/dc, d/dcs, d/dphi1, d/dphi2); used in corrected mode (fixes D-6)."""
-    rt = p.R * p.T
-    A_, B_ = p.alpha_a * p.F / rt, p.alpha_c * p.F / rt
-    eta = phi1 - phi2 - ocp(p, c, cs)
-    i0, di0_dcs = exchange_current_and_slope(p, c, cs)
-    du_dc, du_dcs = ocp_slopes(p, c, cs)
-    with np.errstate(invalid="ignore", over="ignore", divide="ignore"):
-        ea, ec = np.exp(A_ * eta), np.exp(-B_ * eta)
-        i = i0 * (ea - ec)
-        di_deta = i0 * (A_ * ea + B_ * ec)
-        d_c = p.alpha_a * i / c - di_deta * du_dc
-        d_cs = di0_dcs * (ea - ec) - di_deta * du_dcs
-    return i, d_c, d_cs, di_deta, -di_deta
 
 
 def li_exchange_current(p: Params, c):
