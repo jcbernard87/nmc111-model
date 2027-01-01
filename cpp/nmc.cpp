@@ -272,22 +272,76 @@ std::string lower(std::string s) {
     return s;
 }
 
-// Minimal Fortran-namelist reader: &group name = value, ... / ; '!' comments; d exponents.
-Params read_input(const std::string& path) {
+// The file's text without its '!' comments (a '!' inside quotes is text).
+std::string read_text(const std::string& path) {
     std::ifstream in(path);
     if (!in) throw std::runtime_error("input file not found: " + path);
-    std::string text, line;
-    while (std::getline(in, line)) {
-        std::string out;
-        char quote = 0;
-        for (char ch : line) {
-            if (quote) { if (ch == quote) quote = 0; }
-            else if (ch == '\'' || ch == '"') quote = ch;
-            else if (ch == '!') break;
-            out += ch;
-        }
-        text += out + "\n";
+    std::string out;
+    char quote = 0;
+    bool comment = false;
+    for (char ch; in.get(ch);) {
+        if (comment) comment = ch != '\n';
+        else if (quote) { if (ch == quote) quote = 0; }
+        else if (ch == '\'' || ch == '"') quote = ch;
+        else if (ch == '!') comment = true;
+        if (!comment) out += ch;
     }
+    return out;
+}
+
+// A whole word as a finite number: std::stoi and std::stod alone would read 50.7 as 50, and accept 0.4x and nan.
+double number(const std::string& name, std::string val, bool integer) {
+    if (!integer) {
+        std::replace(val.begin(), val.end(), 'd', 'e');
+        std::replace(val.begin(), val.end(), 'D', 'e');
+    }
+    std::size_t used = 0;
+    double x = 0.0;
+    try { x = integer ? std::stoi(val, &used) : std::stod(val, &used); } catch (const std::logic_error&) { used = 0; }
+    if (used == 0 || used != val.size() || !std::isfinite(x))
+        throw std::runtime_error("'" + name + "' must be " + (integer ? "an integer" : "a finite number") + ", got " + val);
+    return x;
+}
+
+bool quoted(const std::string& val) { return val.front() == '\'' || val.front() == '"'; }
+
+// Fortran-namelist reader: &group name = value, ... / ; '!' comments; d exponents. Anything else is an error.
+// Returns {group: {name: value}} with lower-case names; strings keep their quotes.
+using Namelist = std::map<std::string, std::map<std::string, std::string>>;
+
+Namelist read_namelist(const std::string& path) {
+    const std::string text = read_text(path);
+    const std::regex group(R"(\s*&(\w*)((?:'[^']*'|"[^"]*"|[^&/'"])*)(/?))");   // a '/' inside quotes is text
+    const std::regex entry(R"([\s,]*(\w+)\s*=\s*('[^']*'|"[^"]*"|[^\s,='"]+)(?=[\s,]|$))");
+    const auto here = std::regex_constants::match_continuous;
+    auto rest = [](std::string::const_iterator from, const std::string& s) {  // what is left of s, on one line
+        const std::string left(from, s.cend());
+        const auto i = left.find_first_not_of(" ,\t\r\n");
+        return i == std::string::npos ? std::string() : left.substr(i, left.find_first_of("\r\n", i) - i);
+    };
+    Namelist nl;
+    auto at = text.cbegin();
+    for (std::smatch g; std::regex_search(at, text.cend(), g, group, here); at = g[0].second) {
+        const std::string gname = lower(g[1]), body = g[2];
+        if (nl.count(gname)) throw std::runtime_error("namelist group &" + gname + " appears twice");
+        if (g[3].length() == 0) throw std::runtime_error("namelist group &" + gname + " has no closing /");
+        auto& entries = nl[gname];
+        std::string last = "&" + gname;
+        auto from = body.cbegin();
+        for (std::smatch e; std::regex_search(from, body.cend(), e, entry, here); from = e[0].second) {
+            last = lower(e[1]);
+            if (!entries.emplace(last, e[2].str()).second)
+                throw std::runtime_error("'" + last + "' appears twice in &" + gname);
+        }
+        if (!rest(from, body).empty())
+            throw std::runtime_error("&" + gname + ": expected name = value after " + last + ", got " + rest(from, body));
+    }
+    if (!rest(at, text).empty()) throw std::runtime_error("text outside a namelist group: " + rest(at, text));
+    return nl;
+}
+
+Params read_input(const std::string& path) {
+    const Namelist nl = read_namelist(path);
     auto parse = [&](Params& p) {
     std::map<std::string, double*> reals = {
         {"l_cath_um", &p.L_cath_um}, {"l_sep", &p.L_sep}, {"eps", &p.eps}, {"eps_am", &p.eps_AM},
@@ -327,27 +381,18 @@ Params read_input(const std::string& path) {
                     "profile_every", "profile_times"}},
         {"agglomerate", {"nja", "time_mod", "r_agg", "r_xtal", "eps_agg", "d_agg", "tortuosity_e", "mass_loading", "percent_active", "mol_vol", "c0_init", "tau_agg", "sigma_agg", "dt_s"}},
     };
-    const std::regex group(R"(&(\w+)((?:'[^']*'|"[^"]*"|[^/'"])*)/)");   // a '/' inside quotes is text
-    const std::regex entry(R"((\w+)\s*=\s*('[^']*'|"[^"]*"|[^,\s/]+))");
-    std::set<std::string> seen_groups;
-    for (std::sregex_iterator g(text.begin(), text.end(), group), end; g != end; ++g) {
-        const std::string gname = lower((*g)[1]);
-        if (!seen_groups.insert(gname).second) throw std::runtime_error("namelist group &" + gname + " appears twice");
+    for (const auto& [gname, entries] : nl) {
         const auto gi = groups.find(gname);
         if (gi == groups.end()) throw std::runtime_error("unknown namelist group &" + gname);
-        const std::string body = (*g)[2];
-        for (std::sregex_iterator e(body.begin(), body.end(), entry); e != end; ++e) {
-            const std::string name = lower((*e)[1]);
+        for (const auto& [name, val] : entries) {
             if (!gi->second.count(name)) throw std::runtime_error("unknown name '" + name + "' in &" + gname);
-            std::string val = (*e)[2];
             if (strs.count(name)) {
-                *strs[name] = (val.front() == '\'' || val.front() == '"') ? val.substr(1, val.size() - 2) : val;
+                if (!quoted(val)) throw std::runtime_error("'" + name + "' must be a quoted string, got " + val);
+                *strs[name] = val.substr(1, val.size() - 2);
+            } else if (ints.count(name)) {
+                *ints[name] = static_cast<int>(number(name, val, true));
             } else {
-                std::replace(val.begin(), val.end(), 'd', 'e');
-                std::replace(val.begin(), val.end(), 'D', 'e');
-                if (ints.count(name)) *ints[name] = std::stoi(val);
-                else if (reals.count(name)) *reals[name] = std::stod(val);
-                else throw std::runtime_error("unknown name in input: " + name);
+                *reals.at(name) = number(name, val, false);
             }
         }
     }
@@ -362,6 +407,17 @@ Params read_input(const std::string& path) {
         q.V_min = 3.0; q.V_max = 4.4;
         parse(q);
         p = q;
+        // settings of the other models, or (in corrected mode) of the faithful agglomerate model, are an error
+        std::vector<std::string> other = {"eps_am", "nj_crystal", "z_plus", "z_minus", "r_p", "crystal_shape", "d_c",
+                                          "phi2_init", "n_steps"};
+        if (p.mode != "faithful") other.insert(other.end(), {"d_agg", "tortuosity_e", "time_mod"});
+        std::string unused;
+        for (const auto& name : other)
+            for (const auto& kv : nl)
+                if (kv.second.count(name)) unused += (unused.empty() ? "" : ", ") + name;
+        if (!unused.empty())
+            throw std::runtime_error(std::string("the agglomerate model") + (p.mode != "faithful" ? " in corrected mode" : "") +
+                                     " does not use: " + unused);
     }
     return p;
 }
@@ -403,15 +459,15 @@ std::vector<Step> parse_protocol(const std::string& text, double C_rate, double 
         else fail("unknown step type " + w);
         st.Vmin = V_min; st.Vmax = V_max;
         bool hasC = false, hasV = false;
+        std::set<std::string> keys;
         while (words >> w) {
             const auto eq = w.find('=');
             if (eq == std::string::npos) fail("expected key=value, got " + w);
             const std::string key = lower(w.substr(0, eq));
-            std::string val = w.substr(eq + 1);
-            std::replace(val.begin(), val.end(), 'd', 'e');
-            std::replace(val.begin(), val.end(), 'D', 'e');
-            double v;
-            try { v = std::stod(val); } catch (...) { fail("bad number " + val); }
+            const std::string val = w.substr(eq + 1);
+            if (!keys.insert(key).second) fail(key + " appears twice");
+            double v = 0.0;
+            try { v = number(key, val, false); } catch (...) { fail("bad number " + val); }
             if (st.kind == Kind::cc) {
                 if (key == "c") { st.C = v; hasC = true; }
                 else if (key == "t") st.t = v;

@@ -12,7 +12,7 @@ from pathlib import Path
 from .agglomerate import AggParams
 from .uniform import namelist as _unl
 
-# namelist name -> AggParams field, per group
+# namelist name -> AggParams field, per group (None: a setting of the other models)
 AGG_NAMES = {
     "cell": {"l_cath_um": "thickness_um", "l_sep": "L_sep", "nj": "nj", "sep_node": "sep_node", "eps": "eps",
              "eps_sep": "eps_sep", "tau_sep": "tau_sep", "bruggeman": "bruggeman", "eps_am": None, "nj_crystal": None},
@@ -36,6 +36,7 @@ AGG_NAMES = {
                     "mass_loading": "mass_loading", "percent_active": "percent_active", "mol_vol": "mol_vol",
                     "c0_init": "c0_init", "tau_agg": "tau_agg", "sigma_agg": "sigma_agg", "dt_s": "dt_s"},
 }
+AGG_FAITHFUL_ONLY = ("d_agg", "tortuosity_e", "time_mod")
 
 
 def _check_mesh(p, model):
@@ -53,7 +54,7 @@ def load(path):
     text = Path(path).read_text()
     data = _unl.parse(text)
     model = str(data.pop("model", {}).get("particle_model", "uniform")).lower()
-    out_file = data.get("output", {}).get("file", "Time_Voltage.txt")
+    out_file = _unl.typed(data.get("output", {}).get("file", "Time_Voltage.txt"), str, "file")
     if model in ("uniform", "crystal"):
         if "agglomerate" in data:
             raise ValueError("&agglomerate is only for particle_model = 'agglomerate'")
@@ -67,7 +68,9 @@ def load(path):
         return p, model, extra.get("file", out_file)
     if model != "agglomerate":
         raise ValueError("particle_model must be 'uniform', 'crystal' or 'agglomerate'")
-    values = {}
+    types = {f.name: f.type for f in fields(AggParams)}
+    values, unused = {}, []
+    corrected = data.get("numerics", {}).get("mode", "corrected") == "corrected"
     for group, entries in data.items():
         if group not in AGG_NAMES:
             raise ValueError(f"unknown namelist group &{group}")
@@ -75,12 +78,15 @@ def load(path):
             if key not in AGG_NAMES[group]:
                 raise ValueError(f"unknown name {key!r} in &{group}")
             name = AGG_NAMES[group][key]
-            if name is not None:
-                values[name] = val
-    types = {f.name: f.type for f in fields(AggParams)}
-    for name, val in list(values.items()):
-        t = str(types[name])
-        values[name] = int(val) if t == "int" else (str(val) if t == "str" else float(val))
+            if key == "file":
+                continue
+            if name is None or (corrected and key in AGG_FAITHFUL_ONLY):
+                unused.append(key)
+            else:
+                values[name] = _unl.typed(val, types[name], key)
+    if unused:
+        raise ValueError(f"the agglomerate model{' in corrected mode' if corrected else ''} does not use: "
+                         + ", ".join(unused))
     mode = values.pop("mode", "corrected")
     if mode not in ("faithful", "corrected"):
         raise ValueError(f"mode must be 'faithful' or 'corrected', got {mode!r}")
