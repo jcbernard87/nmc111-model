@@ -57,6 +57,19 @@ def test_residual_matches_independent_reference(mid_discharge):
     assert rel.max() < 1e-10, rel
 
 
+def _time_terms(asm, dt):
+    """Storage coefficients T (nj, 4): the time-derivative part of each row is T * (c - c_old)."""
+    p, m = asm.p, asm.mesh
+    T = np.zeros((m.nj, 4))
+    sep, cathode = slice(1, m.s), slice(m.s + 1, m.nj - 1)
+    T[0, 3] = -(p.vf_AM / dt)
+    T[sep, 0] = -(p.eps_sep / dt * m.dx[sep])
+    T[sep, 3] = -((1.0 - p.eps_sep) / dt)
+    T[cathode, 0] = -((p.eps / dt) * m.dx[cathode])
+    T[m.s:, 3] = -(p.vf_AM / dt)
+    return T
+
+
 def test_faithful_residual_shows_D2_and_D11(mid_discharge):
     """Faithful mode differs from the intended equations in the cation row (D-2) and current row (D-11)."""
     pc, x_old, x = mid_discharge
@@ -64,7 +77,7 @@ def test_faithful_residual_shows_D2_and_D11(mid_discharge):
     p = Params.faithful(k_rxn=FAITHFUL_K, sigma=0.1, C_rate=1.0)
     asm = Assembler(p)
     _, _, _, G, _ = asm.assemble(c, 1.0)
-    G = G - asm.time_terms(1.0) * (c - c_old)
+    G = G - _time_terms(asm, 1.0) * (c - c_old)
     R = residual(p.with_(mode="corrected"), c, c_old, 1.0)
     err = np.abs(G + R).max(axis=0) / np.abs(R).max(axis=0)
     assert err[0] > 0.1 and err[2] > 0.1           # D-2 (cation flux) and D-11 (current)
@@ -73,7 +86,7 @@ def test_faithful_residual_shows_D2_and_D11(mid_discharge):
 def _fill(asm, c_old, dt=1.0):
     def fill(c):
         A, B, D, G, _ = asm.assemble(c, dt)
-        return A, B, D, G - asm.time_terms(dt) * (c - c_old)
+        return A, B, D, G - _time_terms(asm, dt) * (c - c_old)
     return fill
 
 

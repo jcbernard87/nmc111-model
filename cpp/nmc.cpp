@@ -462,7 +462,6 @@ void validate(const Params& p) {
 
 // ============================== model ==============================
 constexpr int NV = 4, IC = 0, IP1 = 1, IP2 = 2, ICS = 3;
-constexpr double THETA_REG = 1.0e-6;  // D-13 regularization threshold
 
 // ============================== protocol ==============================
 enum class Kind { cc, cv, rest };
@@ -538,11 +537,10 @@ using Mat = double[NV][NV];
 struct Model {
     Params p;
     bool faithful;
-    double lit36, x_max, spec_a, tortuosity, i_spec, eps_sep_face, phi1_sign, mass_area, i_1C;
+    double lit36, x_max, spec_a, tortuosity, i_spec, mass_area, i_1C;
     double vf_AM, L_cath;  // active volume fraction; cathode thickness [cm]
     double dplus = 0.0, dminus = 0.0;  // ion diffusivities (corrected mode)
     double i_app;  // applied current density [A/cm2]; changes step by step in corrected mode
-    bool full_current;
     double dcat_s, dan_s, ucat_s, uan_s, dcat_c, dan_c, ucat_c, uan_c;
     int s;  // 0-based interface node
     std::vector<double> dx, aW, aE, bW, bE;
@@ -563,17 +561,11 @@ struct Model {
             if (p.k_rxn < 0 || p.sigma < 0) throw std::runtime_error("faithful uniform-particle runs need k_rxn and sigma in the input");
             lit36 = r32(3.6);
             x_max = r32(0.55);
-            eps_sep_face = p.eps;   // D-2
-            phi1_sign = -1.0;       // D-1
-            full_current = false;   // D-11
         } else {
             if (p.k_rxn < 0) p.k_rxn = 2.5e-6;  // generic defaults (docs/parameters.md)
             if (p.sigma < 0) p.sigma = 0.1;
             lit36 = 3.6;
             x_max = 0.55;
-            eps_sep_face = p.eps_sep;
-            phi1_sign = 1.0;
-            full_current = true;
         }
         L_cath = p.L_cath_um * 1.0e-4;  // the original writes 24 * 1.0d-4
         vf_AM = p.eps_AM;
@@ -602,80 +594,31 @@ struct Model {
         for (int j = 0; j < nj - 1; ++j) { aE[j] = dx[j] / (dx[j + 1] + dx[j]); bE[j] = 2.0 / (dx[j] + dx[j + 1]); }
     }
 
-    // ---- kinetics ----
     double cs_max() const { return x_max * (p.rho / p.M); }
-    // Redlich-Kister sum; accumulated in single precision in faithful mode (the original's Vint, D-4)
+    // ---- faithful mode's kinetics ----
+    // Redlich-Kister sum, accumulated in single precision (the original's Vint, D-4)
     double rk_sum(double th) const {
         float vint = 0.0f;
-        double vd = 0.0;
         for (int k = 0; k <= 10; ++k) {
-            const double ak = faithful ? r32(AK_UNIFORM[k]) : AK_UNIFORM[k];
-            // corrected: the k = 0 term is 2 theta - 1 alone (0/0 at theta = 1/2 would give NaN)
-            const double term = (k == 0 && !faithful)
-                                    ? ak * (2 * th - 1)
-                                    : ak * (powi(2 * th - 1, k + 1) - (2 * th * k * (1 - th)) / powi(2 * th - 1, 1 - k));
-            if (faithful) vint = static_cast<float>(static_cast<double>(vint) + term);
-            else vd = vd + term;
+            const double term = r32(AK_UNIFORM[k]) *
+                                (powi(2 * th - 1, k + 1) - (2 * th * k * (1 - th)) / powi(2 * th - 1, 1 - k));
+            vint = static_cast<float>(static_cast<double>(vint) + term);
         }
-        return faithful ? static_cast<double>(vint) : vd;
+        return static_cast<double>(vint);
     }
     // U = U_ref + (RT/F) ln[(c/c_bulk)(1-theta)/theta] + Redlich-Kister sum (docs/model.md section 2)
     double ocp(double c, double cs) const {
         const double th = (cs / (p.rho / p.M)) / x_max;
-        const double u_ref = faithful ? r32(3.8685682447595453) : 3.8685682447595453;
-        return u_ref + p.R * p.T / p.F * std::log(c / p.c_bulk * (1.0 - th) / th) + rk_sum(th);
-    }
-    // dU/dc and dU/dcs (corrected mode)
-    void ocp_slopes(double c, double cs, double& du_dc, double& du_dcs) const {
-        const double th = (cs / (p.rho / p.M)) / x_max, x = 2 * th - 1, rtf = p.R * p.T / p.F;
-        double drk = 0.0;
-        for (int k = 0; k <= 10; ++k) {
-            double term = 2.0 * (2 * k + 1) * powi(x, k);
-            if (k >= 2) term = term - 4.0 * k * (k - 1) * th * (1 - th) * powi(x, k - 2);
-            drk = drk + AK_UNIFORM[k] * term;
-        }
-        du_dc = rtf / c;
-        du_dcs = (rtf * (-1.0 / (1.0 - th) - 1.0 / th) + drk) / ((p.rho / p.M) * x_max);
+        return r32(3.8685682447595453) + p.R * p.T / p.F * std::log(c / p.c_bulk * (1.0 - th) / th) + rk_sum(th);
     }
     double rate(double c, double cs, double p1, double p2) const {
         const double eta = p1 - p2 - ocp(c, cs);
         double i0 = p.F * p.k_rxn * std::pow(c, p.alpha_a) * std::pow(cs_max() - cs, p.alpha_a) * std::pow(cs, p.alpha_c);
-        if (faithful) i0 = r32(i0);  // D-4
+        i0 = r32(i0);  // D-4
         return i0 * (std::exp(p.alpha_a * p.F * eta / (p.R * p.T)) - std::exp(-(p.alpha_c * p.F * eta / (p.R * p.T))));
     }
     // rate and finite-difference derivatives w.r.t. (c, phi1, phi2, cs) (D-6)
-    // rate and exact derivatives; corrected mode (fixes D-6)
-    // x^alpha, replaced below delta by a C1 quadratic with g(0) = 0 and a finite slope (D-13)
-    static void power_reg(double x, double alpha, double delta, double& g, double& dg) {
-        if (x < delta) {
-            const double u = x / delta;
-            g = std::pow(delta, alpha) * ((2.0 - alpha) * u + (alpha - 1.0) * u * u);
-            dg = std::pow(delta, alpha - 1.0) * ((2.0 - alpha) + 2.0 * (alpha - 1.0) * u);
-        } else {
-            g = std::pow(x, alpha);
-            dg = alpha * std::pow(x, alpha - 1.0);
-        }
-    }
-    void rate_derivs_exact(double c, double cs, double p1, double p2, double& i, double di[NV]) const {
-        const double rt = p.R * p.T, aa = p.alpha_a * p.F / rt, bb = p.alpha_c * p.F / rt;
-        const double eta = p1 - p2 - ocp(c, cs);
-        double du_dc, du_dcs;
-        ocp_slopes(c, cs, du_dc, du_dcs);
-        double gv, dgv, gs, dgs;
-        power_reg(cs_max() - cs, p.alpha_a, THETA_REG * cs_max(), gv, dgv);
-        power_reg(cs, p.alpha_c, THETA_REG * cs_max(), gs, dgs);
-        const double pre = p.F * p.k_rxn * std::pow(c, p.alpha_a);
-        const double i0 = pre * gv * gs, di0 = pre * (gs * -dgv + gv * dgs);
-        const double ea = std::exp(aa * eta), ec = std::exp(-bb * eta);
-        i = i0 * (ea - ec);
-        const double di_deta = i0 * (aa * ea + bb * ec);
-        di[IC] = p.alpha_a * i / c - di_deta * du_dc;
-        di[ICS] = di0 * (ea - ec) - di_deta * du_dcs;
-        di[IP1] = di_deta;
-        di[IP2] = -di_deta;
-    }
     void rate_derivs(double c, double cs, double p1, double p2, double& i, double di[NV]) const {
-        if (!faithful) { rate_derivs_exact(c, cs, p1, p2, i, di); return; }
         const double h = p.fd_step;
         i = rate(c, cs, p1, p2);
         di[IC] = c <= h ? (rate(c + h, cs, p1, p2) - i) / h
@@ -686,35 +629,7 @@ struct Model {
         di[IP2] = (rate(c, cs, p1, p2 + h) - rate(c, cs, p1, p2 - h)) / (2.0 * h);
     }
 
-    // ---- corrected-mode time step ----
-    // storage coefficients: the time-derivative part of each row is T * (c - c_old)
-    std::vector<double> time_terms(double dt) const {
-        const int nj = p.nj;
-        std::vector<double> T(static_cast<std::size_t>(nj) * NV, 0.0);
-        T[ICS] = -(vf_AM / dt);
-        for (int j = 1; j < s; ++j) { T[j * NV + IC] = -(p.eps_sep / dt * dx[j]); T[j * NV + ICS] = -((1.0 - p.eps_sep) / dt); }
-        for (int j = s + 1; j < nj - 1; ++j) T[j * NV + IC] = -((p.eps / dt) * dx[j]);
-        for (int j = s; j < nj; ++j) T[j * NV + ICS] = -(vf_AM / dt);
-        return T;
-    }
-    // largest step <= 1 keeping 0 < c and 0 < cs < cs_max (at most 90 % of the way to a bound)
-    // and changing no potential by more than 0.1 V (Butler-Volmer exponentials make Newton overshoot)
-    double bounded_step(const std::vector<double>& c, const std::vector<double>& d) const {
-        const double keep = 0.9, csm = cs_max(), max_dphi = 0.1;  // potential change cap per iteration [V]
-        double lam = 1.0, dphi = 0.0;
-        for (int j = 0; j < p.nj; ++j)
-            dphi = std::max({dphi, std::abs(d[j * NV + IP1]), std::abs(d[j * NV + IP2])});
-        if (dphi > max_dphi) lam = max_dphi / dphi;
-        for (int j = 0; j < p.nj; ++j) {
-            const double dcc = d[j * NV + IC], dcs = d[j * NV + ICS];
-            if (dcc < 0) lam = std::min(lam, keep * (c[j * NV + IC] - 0.0) / -dcc);
-            if (dcs < 0) lam = std::min(lam, keep * (c[j * NV + ICS] - 0.0) / -dcs);
-            if (dcs > 0) lam = std::min(lam, keep * (csm - c[j * NV + ICS]) / dcs);
-        }
-        return std::max(lam, 0.0);
-    }
-
-    // ---- assembly ----
+    // ---- faithful mode's assembly ----
     void face(double e, double dcat, double ucat, double dan, double uan, double cf, double gphi2, Mat& dd, Mat& ff) const {
         const double k = p.z_plus * p.z_plus * ucat + p.z_minus * p.z_minus * uan;
         dd[IC][IC] = -(e * dcat);
@@ -725,9 +640,7 @@ struct Model {
         dd[IP2][IP2] = -(e * (p.F * p.F) * k * cf);
     }
     double current(const Mat& ff, const Mat& dd, const double* cf, const double* gf) const {
-        double v = ff[IP2][IP2] * cf[IP2] + dd[IP2][IP2] * gf[IP2];
-        if (full_current) v = v + dd[IP2][IC] * gf[IC];  // D-11
-        return v;
+        return ff[IP2][IP2] * cf[IP2] + dd[IP2][IP2] * gf[IP2];  // D-11: without the diffusion current
     }
     void solid_row(double i, const double di[NV], double dt, Mat& rj, double* g) const {
         for (int k = 0; k < NV; ++k) rj[ICS][k] = -(spec_a * di[k] / p.F);
@@ -739,6 +652,7 @@ struct Model {
                   std::vector<double>& Dm, std::vector<double>& G) const {
         const int nj = p.nj;
         const double F = p.F, a = spec_a, eps = p.eps, eps_sep = p.eps_sep, sig = p.sigma;
+        const double eps_face = eps;  // D-2: the separator faces next to the boundary nodes use the cathode porosity
         std::fill(A.begin(), A.end(), 0.0); std::fill(B.begin(), B.end(), 0.0);
         std::fill(Dm.begin(), Dm.end(), 0.0); std::fill(G.begin(), G.end(), 0.0);
         auto C = [&](int j, int k) { return c[static_cast<std::size_t>(j) * NV + k]; };
@@ -754,13 +668,13 @@ struct Model {
             const double dxj = dx[j];
 
             if (j == 0) {  // Li-foil face
-                dE[IC][IC] = -(eps_sep_face * dcat_s);
-                fE[IC][IC] = -(eps_sep_face * p.z_plus * ucat_s * F * gE[IP2]);
-                dE[IC][IP2] = -(eps_sep_face * p.z_plus * ucat_s * F * cE[IC]);
+                dE[IC][IC] = -(eps_face * dcat_s);
+                fE[IC][IC] = -(eps_face * p.z_plus * ucat_s * F * gE[IP2]);
+                dE[IC][IP2] = -(eps_face * p.z_plus * ucat_s * F * cE[IC]);
                 g[IC] = -i_app / F + (dE[IC][IC] * gE[IC] + fE[IC][IC] * cE[IC]);
                 rj[ICS][ICS] = 0.0 - 1.0 * vf_AM / dt;
-                dE[IP1][IP1] = -(1.0 - eps_sep_face) * sig;
-                g[IP1] = phi1_sign * dE[IP1][IP1] * gE[IP1];
+                dE[IP1][IP1] = -(1.0 - eps_face) * sig;
+                g[IP1] = -dE[IP1][IP1] * gE[IP1];  // D-1: the sign is wrong
                 rj[IP2][IP2] = 1.0;
                 g[IP2] = 0.0 - C(j, IP2);
             } else if (j < s) {  // separator interior
@@ -774,10 +688,10 @@ struct Model {
                 g[IP1] = 0.0 - (fW[IP1][IP1] * cW[IP1] + dW[IP1][IP1] * gW[IP1]) + (fE[IP1][IP1] * cE[IP1] + dE[IP1][IP1] * gE[IP1]);
                 g[IP2] = 0.0 - current(fW, dW, cW, gW) + current(fE, dE, cE, gE);
             } else if (j == s) {  // separator/cathode interface
-                face(eps_sep_face, dcat_s, ucat_s, dan_s, uan_s, cW[IC], gW[IP2], dW, fW);
+                face(eps_face, dcat_s, ucat_s, dan_s, uan_s, cW[IC], gW[IP2], dW, fW);
                 face(eps, dcat_c, ucat_c, dan_c, uan_c, cE[IC], gE[IP2], dE, fE);
                 g[IC] = 0.0 - (fW[IC][IC] * cW[IC] + dW[IC][IC] * gW[IC]) + (fE[IC][IC] * cE[IC] + dE[IC][IC] * gE[IC]);
-                dW[IP1][IP1] = -(1.0 - eps_sep_face) * sig;
+                dW[IP1][IP1] = -(1.0 - eps_face) * sig;
                 dE[IP1][IP1] = -(1.0 - eps) * sig;
                 g[IP1] = 0.0 - (fW[IP1][IP1] * cW[IP1] + dW[IP1][IP1] * gW[IP1]) + (fE[IP1][IP1] * cE[IP1] + dE[IP1][IP1] * gE[IP1]);
                 g[IP2] = 0.0 - current(fW, dW, cW, gW) + current(fE, dE, cE, gE);

@@ -78,11 +78,9 @@ program nmc
 
     ! ---------------- derived quantities and mode switches ----------------
     logical  :: faithful
-    real(dp) :: lit36, x_max, spec_a, tortuosity, i_spec, i_app, eps_sep_face, phi1_sign
-    logical  :: full_current
+    real(dp) :: lit36, x_max, spec_a, tortuosity, i_spec, i_app
     real(dp) :: dcat_s, dan_s, ucat_s, uan_s, dcat_c, dan_c, ucat_c, uan_c
     real(dp) :: mass_area, i_1C, vf_AM   ! vf_AM: active volume fraction
-    real(dp), parameter :: THETA_REG = 1.0e-6_dp       ! D-13 regularization threshold
 
     ! ---------------- agglomerate model (particle_model = 'agglomerate') ----------------
     integer  :: nja = 33                          ! nodes along an agglomerate radius
@@ -1027,17 +1025,11 @@ contains
             end if
             lit36 = r32(3.6_dp)
             x_max = r32(0.55_dp)
-            eps_sep_face = eps          ! D-2
-            phi1_sign = -1.0_dp         ! D-1
-            full_current = .false.      ! D-11
         else
             if (k_rxn < 0) k_rxn = 2.5e-6_dp           ! generic defaults (docs/parameters.md)
             if (sigma < 0) sigma = 0.1_dp
             lit36 = 3.6_dp
             x_max = 0.55_dp
-            eps_sep_face = eps_sep
-            phi1_sign = 1.0_dp
-            full_current = .true.
         end if
 
         L_cath = L_cath_um*1.0e-4_dp     ! the uniform original writes 24 * 1.0d-4
@@ -1087,7 +1079,7 @@ contains
         end do
     end subroutine setup
 
-    ! =============================== kinetics ===============================
+    ! =============================== faithful mode's kinetics ===============================
     real(dp) function cs_max()
         cs_max = x_max*(rho/M)
     end function cs_max
@@ -1097,67 +1089,23 @@ contains
         real(dp), intent(in) :: cc, cs
         real(dp) :: th
         th = (cs/(rho/M))/x_max
-        ocp = u_ref() + R*T/F*log(cc/c_bulk*(1.0_dp - th)/th) + rk_sum(th)
+        ocp = r32(3.8685682447595453_dp) + R*T/F*log(cc/c_bulk*(1.0_dp - th)/th) + rk_sum(th)
     end function ocp
 
-    real(dp) function u_ref()
-        if (faithful) then
-            u_ref = r32(3.8685682447595453_dp)
-        else
-            u_ref = 3.8685682447595453_dp
-        end if
-    end function u_ref
-
     real(dp) function rk_sum(th)
-        !! Redlich-Kister sum; accumulated in single precision in faithful mode (the original's Vint, D-4).
+        !! Redlich-Kister sum, accumulated in single precision (the original's Vint, D-4).
         real(dp), intent(in) :: th
         real(dp), parameter :: AK(0:10) = [-0.2018059457910574_dp, 0.1123408808723528_dp, -0.0483699097647364_dp, &
             0.0231624989428732_dp, -0.0377897311905149_dp, -0.3307806975105846_dp, 0.2392976745148739_dp, &
             0.7787126945566982_dp, -0.2599451275866008_dp, -0.5898456896544948_dp, 0.0520147453263591_dp]
         real(sp) :: vint
-        real(dp) :: vd, ak_k
         integer :: kk
         vint = 0.0_sp
-        vd = 0.0_dp
         do kk = 0, 10
-            ak_k = AK(kk)
-            if (faithful) then
-                ak_k = r32(ak_k)
-                vint = real(vint + ak_k*((2*th - 1)**(kk + 1) - (2*th*kk*(1 - th))/(2*th - 1)**(1 - kk)), sp)
-            else if (kk == 0) then
-                vd = vd + ak_k*(2*th - 1)     ! corrected: the k = 0 term alone (0/0 at theta = 1/2 would give NaN)
-            else
-                vd = vd + ak_k*((2*th - 1)**(kk + 1) - (2*th*kk*(1 - th))/(2*th - 1)**(1 - kk))
-            end if
+            vint = real(vint + r32(AK(kk))*((2*th - 1)**(kk + 1) - (2*th*kk*(1 - th))/(2*th - 1)**(1 - kk)), sp)
         end do
-        if (faithful) then
-            rk_sum = real(vint, dp)
-        else
-            rk_sum = vd
-        end if
+        rk_sum = real(vint, dp)
     end function rk_sum
-
-    subroutine ocp_slopes(cc, cs, du_dc, du_dcs)
-        !! dU/dc and dU/dcs (corrected mode).
-        real(dp), intent(in) :: cc, cs
-        real(dp), intent(out) :: du_dc, du_dcs
-        real(dp), parameter :: AK(0:10) = [-0.2018059457910574_dp, 0.1123408808723528_dp, -0.0483699097647364_dp, &
-            0.0231624989428732_dp, -0.0377897311905149_dp, -0.3307806975105846_dp, 0.2392976745148739_dp, &
-            0.7787126945566982_dp, -0.2599451275866008_dp, -0.5898456896544948_dp, 0.0520147453263591_dp]
-        real(dp) :: th, x, drk, term, rtf
-        integer :: k
-        th = (cs/(rho/M))/x_max
-        x = 2*th - 1
-        rtf = R*T/F
-        drk = 0.0_dp
-        do k = 0, 10
-            term = 2.0_dp*(2*k + 1)*x**k
-            if (k >= 2) term = term - 4.0_dp*k*(k - 1)*th*(1 - th)*x**(k - 2)
-            drk = drk + AK(k)*term
-        end do
-        du_dc = rtf/cc
-        du_dcs = (rtf*(-1.0_dp/(1.0_dp - th) - 1.0_dp/th) + drk)/((rho/M)*x_max)
-    end subroutine ocp_slopes
 
     real(dp) function rate(cc, cs, p1, p2)
         !! Butler-Volmer current density per interfacial area [A/cm2], anodic positive.
@@ -1165,7 +1113,7 @@ contains
         real(dp) :: eta, i0
         eta = p1 - p2 - ocp(cc, cs)
         i0 = F*k_rxn*(cc**alpha_a)*((cs_max() - cs)**alpha_a)*(cs**alpha_c)
-        if (faithful) i0 = r32(i0)     ! D-4: implicitly single precision in the original
+        i0 = r32(i0)     ! D-4: implicitly single precision in the original
         rate = i0*(exp(alpha_a*F*eta/(R*T)) - exp(-(alpha_c*F*eta/(R*T))))
     end function rate
 
@@ -1174,10 +1122,6 @@ contains
         real(dp), intent(in) :: cc, cs, p1, p2
         real(dp), intent(out) :: i, di(NV)
         real(dp) :: h
-        if (.not. faithful) then
-            call rate_derivs_exact(cc, cs, p1, p2, i, di)
-            return
-        end if
         h = fd_step
         i = rate(cc, cs, p1, p2)
         if (cc <= h) then
@@ -1193,46 +1137,6 @@ contains
         di(IP1) = (rate(cc, cs, p1 + h, p2) - rate(cc, cs, p1 - h, p2))/(2.0_dp*h)
         di(IP2) = (rate(cc, cs, p1, p2 + h) - rate(cc, cs, p1, p2 - h))/(2.0_dp*h)
     end subroutine rate_derivs
-
-    subroutine power_reg(x, alpha, delta, g, dg)
-        !! x**alpha, replaced below delta by a C1 quadratic with g(0) = 0 and a finite slope (D-13).
-        real(dp), intent(in) :: x, alpha, delta
-        real(dp), intent(out) :: g, dg
-        real(dp) :: u
-        if (x < delta) then
-            u = x/delta
-            g = delta**alpha*((2.0_dp - alpha)*u + (alpha - 1.0_dp)*u*u)
-            dg = delta**(alpha - 1.0_dp)*((2.0_dp - alpha) + 2.0_dp*(alpha - 1.0_dp)*u)
-        else
-            g = x**alpha
-            dg = alpha*x**(alpha - 1.0_dp)
-        end if
-    end subroutine power_reg
-
-    subroutine rate_derivs_exact(cc, cs, p1, p2, i, di)
-        !! Rate and exact derivatives w.r.t. (c, phi1, phi2, cs); corrected mode (fixes D-6).
-        real(dp), intent(in) :: cc, cs, p1, p2
-        real(dp), intent(out) :: i, di(NV)
-        real(dp) :: rt, aa, bb, eta, i0, ea, ec, di_deta, gv, dgv, gs, dgs, pre, di0, du_dc, du_dcs
-        rt = R*T
-        aa = alpha_a*F/rt
-        bb = alpha_c*F/rt
-        eta = p1 - p2 - ocp(cc, cs)
-        call ocp_slopes(cc, cs, du_dc, du_dcs)
-        call power_reg(cs_max() - cs, alpha_a, THETA_REG*cs_max(), gv, dgv)
-        call power_reg(cs, alpha_c, THETA_REG*cs_max(), gs, dgs)
-        pre = F*k_rxn*(cc**alpha_a)
-        i0 = pre*gv*gs
-        di0 = pre*(gs*(-dgv) + gv*dgs)
-        ea = exp(aa*eta)
-        ec = exp(-bb*eta)
-        i = i0*(ea - ec)
-        di_deta = i0*(aa*ea + bb*ec)
-        di(IC) = alpha_a*i/cc - di_deta*du_dc
-        di(ICS) = di0*(ea - ec) - di_deta*du_dcs
-        di(IP1) = di_deta
-        di(IP2) = -di_deta
-    end subroutine rate_derivs_exact
 
     ! =============================== corrected-mode time step ===============================
     subroutine equilibrate()
@@ -1341,7 +1245,7 @@ contains
         end do
     end subroutine advance
 
-    ! =============================== assembly ===============================
+    ! =============================== faithful mode's assembly ===============================
     subroutine face_coeffs(e, dcat, ucat, dan, uan, cface, gphi2, dd, ff)
         !! Cation-flux (row 1) and ionic-current (row 3) coefficients of one face.
         real(dp), intent(in) :: e, dcat, ucat, dan, uan, cface, gphi2
@@ -1359,9 +1263,10 @@ contains
     subroutine assemble(dt)
         real(dp), intent(in) :: dt
         real(dp) :: dW(NV,NV), dE(NV,NV), fW(NV,NV), fE(NV,NV), rj(NV,NV), gg(NV)
-        real(dp) :: cW(NV), cE(NV), gW(NV), gE(NV), i, di(NV)
+        real(dp) :: cW(NV), cE(NV), gW(NV), gE(NV), i, di(NV), eps_face
         integer :: j, k
 
+        eps_face = eps     ! D-2: the separator faces next to the boundary nodes use the cathode porosity
         A = 0.0_dp; B = 0.0_dp; Dm = 0.0_dp; G = 0.0_dp
         do j = 1, nj
             dW = 0.0_dp; dE = 0.0_dp; fW = 0.0_dp; fE = 0.0_dp; rj = 0.0_dp; gg = 0.0_dp
@@ -1378,13 +1283,13 @@ contains
 
             if (j == 1) then
                 ! ---- Li-foil face ----
-                dE(IC,IC)  = -(eps_sep_face*dcat_s)
-                fE(IC,IC)  = -(eps_sep_face*z_plus*ucat_s*F*gE(IP2))
-                dE(IC,IP2) = -(eps_sep_face*z_plus*ucat_s*F*cE(IC))
+                dE(IC,IC)  = -(eps_face*dcat_s)
+                fE(IC,IC)  = -(eps_face*z_plus*ucat_s*F*gE(IP2))
+                dE(IC,IP2) = -(eps_face*z_plus*ucat_s*F*cE(IC))
                 gg(IC) = -i_app/F + (dE(IC,IC)*gE(IC) + fE(IC,IC)*cE(IC))
                 rj(ICS,ICS) = 0.0_dp - 1.0_dp*vf_AM/dt
-                dE(IP1,IP1) = -(1.0_dp - eps_sep_face)*sigma
-                gg(IP1) = phi1_sign*dE(IP1,IP1)*gE(IP1)
+                dE(IP1,IP1) = -(1.0_dp - eps_face)*sigma
+                gg(IP1) = -dE(IP1,IP1)*gE(IP1)     ! D-1: the sign is wrong
                 rj(IP2,IP2) = 1.0_dp
                 gg(IP2) = 0.0_dp - c(IP2,j)
 
@@ -1403,10 +1308,10 @@ contains
 
             else if (j == s) then
                 ! ---- separator/cathode interface ----
-                call face_coeffs(eps_sep_face, dcat_s, ucat_s, dan_s, uan_s, cW(IC), gW(IP2), dW, fW)
+                call face_coeffs(eps_face, dcat_s, ucat_s, dan_s, uan_s, cW(IC), gW(IP2), dW, fW)
                 call face_coeffs(eps, dcat_c, ucat_c, dan_c, uan_c, cE(IC), gE(IP2), dE, fE)
                 gg(IC) = 0.0_dp - (fW(IC,IC)*cW(IC) + dW(IC,IC)*gW(IC)) + (fE(IC,IC)*cE(IC) + dE(IC,IC)*gE(IC))
-                dW(IP1,IP1) = -(1.0_dp - eps_sep_face)*sigma
+                dW(IP1,IP1) = -(1.0_dp - eps_face)*sigma
                 dE(IP1,IP1) = -(1.0_dp - eps)*sigma
                 gg(IP1) = 0.0_dp - (fW(IP1,IP1)*cW(IP1) + dW(IP1,IP1)*gW(IP1)) &
                                  + (fE(IP1,IP1)*cE(IP1) + dE(IP1,IP1)*gE(IP1))
@@ -1459,10 +1364,9 @@ contains
     end subroutine assemble
 
     real(dp) function current(ff, dd, cf, gf)
-        !! Ionic-current face value used in the residual (D-11: faithful mode omits diffusion).
+        !! Ionic-current face value used in the residual (D-11: without the diffusion current).
         real(dp), intent(in) :: ff(NV,NV), dd(NV,NV), cf(NV), gf(NV)
         current = ff(IP2,IP2)*cf(IP2) + dd(IP2,IP2)*gf(IP2)
-        if (full_current) current = current + dd(IP2,IC)*gf(IC)
     end function current
 
     subroutine solid_row(i, di, dt, rj, gg)
