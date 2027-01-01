@@ -91,7 +91,9 @@ def load(path):
 
 
 def run_file(path, out=None):
-    """Run the model an input file describes and write its output file. Returns the result."""
+    """Run the model an input file describes and write its output file. Returns the result.
+
+    Every output file's path is relative to the working folder, as in the Fortran and C++ programs."""
     p, model, out_file = load(path)
     if model == "uniform":
         from .uniform.simulate import run
@@ -102,5 +104,5 @@ def run_file(path, out=None):
     else:
         from .agglomerate_corrected import run_corrected
         r = run_corrected(p)
-    r.write(out or Path(path).parent / out_file)
+    r.write(out or out_file)
     return r

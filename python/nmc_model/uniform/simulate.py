@@ -121,10 +121,15 @@ def _output_row(p: Params, state: str, t: float, c: np.ndarray, mAhg: float):
 
 
 def run(p: Params, *, backend: str = "fortran", pivot: Optional[str] = None, max_steps: Optional[int] = None) -> Result:
-    """Run the model: the original discharge in faithful mode, the protocol in corrected mode."""
+    """Run the model: the original discharge in faithful mode, the protocol in corrected mode.
+
+    pivot is for faithful mode (default 'legacy', as the original); corrected mode always pivots partially.
+    """
     if p.mode == "faithful":
         return _run_faithful(p, backend=backend, pivot=pivot or "legacy", max_steps=max_steps)
-    return _run_protocol(p, backend=backend, pivot=pivot or "partial", max_steps=max_steps)
+    if pivot is not None:
+        raise ValueError("pivot needs mode='faithful': corrected mode always uses partial pivoting")
+    return _run_protocol(p, backend=backend, max_steps=max_steps)
 
 
 def _run_faithful(p: Params, *, backend: str, pivot: str, max_steps: Optional[int]) -> Result:
@@ -241,7 +246,7 @@ def _row(p: Params, t: float, c: np.ndarray, mAhg: float, I: float, step: int):
 class UniformStepper:
     """The uniform-particle model (corrected mode, log variables) as a stepper for nmc_model.driver."""
 
-    def __init__(self, p: Params, *, backend: str, pivot: str):
+    def __init__(self, p: Params, *, backend: str):
         if p.particle_model == "crystal":
             from .crystal import CrystalModel
             self.model = CrystalModel(p)
@@ -352,5 +357,5 @@ def run_with_restarts(stepper, model: str, result, max_steps=None):
     return res
 
 
-def _run_protocol(p: Params, *, backend: str, pivot: str, max_steps: Optional[int]) -> Result:
-    return run_with_restarts(UniformStepper(p, backend=backend, pivot=pivot), p.particle_model, Result(), max_steps)
+def _run_protocol(p: Params, *, backend: str, max_steps: Optional[int]) -> Result:
+    return run_with_restarts(UniformStepper(p, backend=backend), p.particle_model, Result(), max_steps)

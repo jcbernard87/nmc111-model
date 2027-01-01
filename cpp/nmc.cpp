@@ -1380,7 +1380,8 @@ struct Agglomerate {
             else if (std::isnan(dce[IC])) { write_row(false); exit_reason = "nan"; break; }
             else if (t >= 99.0 * 3600.0) { write_row(false); exit_reason = "max_time"; break; }
             if (C(nj - 1)[IC] <= thr_dep) dt = static_cast<double>(static_cast<float>(tmx) / (static_cast<float>(nsteps) * 10.0f));
-            else if (C(nj - 1)[IC] <= thr_dep2) dt = static_cast<double>(static_cast<float>(tmx) / (static_cast<float>(nsteps) * 100.0f));
+            else if (C(nj - 1)[IC] <= thr_dep2)  // never reached, as in the original (D-21)
+                dt = static_cast<double>(static_cast<float>(tmx) / (static_cast<float>(nsteps) * 100.0f));
             else dt = dt_nom;
             t = t + dt;
             if (ramp == 1.0) { current = i_final / 50.0; ramp = 2.0; }

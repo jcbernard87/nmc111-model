@@ -1712,7 +1712,7 @@ contains
                 dt_a = dt_a*1.0001_dp
             else if (cel(IC,nj) <= thr_dep) then
                 dt_a = real(real(tmx, sp)/(real(nsteps, sp)*10.0_sp), dp)
-            else if (cel(IC,nj) <= thr_dep2) then
+            else if (cel(IC,nj) <= thr_dep2) then      ! never reached, as in the original (D-21)
                 dt_a = real(real(tmx, sp)/(real(nsteps, sp)*100.0_sp), dp)
             else
                 dt_a = dt_nom
