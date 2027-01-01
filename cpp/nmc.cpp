@@ -403,6 +403,7 @@ Params read_input(const std::string& path) {
     if (p.particle_model == "agglomerate") {  // defaults of the original conductivity-study template, then the file
         Params q;
         q.particle_model = "agglomerate";
+        q.mode = "corrected";  // faithful runs need values that are not distributed
         q.nj = 75; q.L_cath_um = 100.0; q.eps = 0.4; q.tau_sep = 4.0; q.D = 2.89e-6; q.t_plus = 0.375;
         q.sigma = 0.1; q.M = 96.46; q.rho = 4.7; q.Q_th = 0.155; q.phi1_init = 4.3; q.t_max = 72000.0;
         q.V_min = 3.0; q.V_max = 4.4;
