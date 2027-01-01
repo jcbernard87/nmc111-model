@@ -8,6 +8,8 @@ Every row is written in control-volume form. For each node we collect face-flux
 coefficients (d = coefficient of the face gradient, f = coefficient of the face
 value), a local Jacobian `rj` and the right-hand side `g`, then convert them into
 the BAND blocks A, B, D, G with A dc[j-1] + B dc[j] + D dc[j+1] = G.
+
+The assembly is faithful mode's; corrected mode solves in log variables (logcore.py).
 """
 from __future__ import annotations
 
@@ -75,20 +77,15 @@ def transport(p: Params, tau: float) -> Transport:
 
 
 class Assembler:
-    """Builds the linearized block system for one time step."""
+    """Builds faithful mode's linearized block system for one time step."""
 
     def __init__(self, p: Params):
+        if p.mode != "faithful":
+            raise ValueError("Assembler needs mode='faithful'")
         self.p = p
         self.mesh = make_mesh(p)
         self.tr_sep = transport(p, p.tau_sep)
         self.tr_cat = transport(p, p.tortuosity)
-        faithful = p.mode == "faithful"
-        # D-2: separator faces adjacent to the boundary nodes use the cathode porosity in faithful mode
-        self.eps_sep_face = p.eps if faithful else p.eps_sep
-        # D-1: sign of the Li-foil face solid-potential row
-        self.phi1_row_sign = -1.0 if faithful else 1.0
-        # D-11: include the diffusion current in the ionic-current residual
-        self.full_current = not faithful
 
     # -- helpers -----------------------------------------------------------------
     def _cation(self, eps, tr, cface, gphi2):
@@ -108,18 +105,6 @@ class Assembler:
         d33 = -(eps * p.F ** 2 * k * cface)
         return d31, f31, d33
 
-    def time_terms(self, dt: float) -> np.ndarray:
-        """Storage coefficients T (nj, 4): the time-derivative part of each row is T * (c - c_old)."""
-        p, m = self.p, self.mesh
-        s, nj = m.s, m.nj
-        T = np.zeros((nj, N))
-        T[0, CS] = -(p.vf_AM / dt)
-        T[1:s, C] = -(p.eps_sep / dt * m.dx[1:s])
-        T[1:s, CS] = -((1.0 - p.eps_sep) / dt)
-        T[s + 1:nj - 1, C] = -((p.eps / dt) * m.dx[s + 1:nj - 1])
-        T[s:, CS] = -(p.vf_AM / dt)
-        return T
-
     # -- assembly ----------------------------------------------------------------
     def assemble(self, c: np.ndarray, dt: float, I: Optional[float] = None):
         """Return (A, B, D, G, i_rxn) for state c with shape (nj, 4) and applied current I [A/cm2]."""
@@ -136,22 +121,21 @@ class Assembler:
         cE[:-1] = m.aE[:-1, None] * c[1:] + (1.0 - m.aE[:-1, None]) * c[:-1]
         gE[:-1] = m.bE[:-1, None] * (c[1:] - c[:-1])
 
-        rates = kinetics.reaction_derivatives if p.mode == "faithful" else kinetics.reaction_derivatives_analytic
-        i, di_c, di_cs, di_p1, di_p2 = rates(p, c[:, C], c[:, CS], c[:, P1], c[:, P2])
+        i, di_c, di_cs, di_p1, di_p2 = kinetics.reaction_derivatives(p, c[:, C], c[:, CS], c[:, P1], c[:, P2])
         dI = np.stack([di_c, di_p1, di_p2, di_cs], axis=1)   # derivative w.r.t. each unknown column
 
         dW = np.zeros((nj, N, N)); dE = np.zeros((nj, N, N))
         fW = np.zeros((nj, N, N)); fE = np.zeros((nj, N, N))
         rj = np.zeros((nj, N, N)); g = np.zeros((nj, N))
 
-        def west(rows, eps, tr, sl):
+        def west(eps, tr, sl):
             """Fill west-face cation (row 0) and current (row 2) coefficients for node slice sl."""
             d11, f11, d13 = self._cation(eps, tr, cW[sl, C], gW[sl, P2])
             d31, f31, d33 = self._current(eps, tr, cW[sl, C], gW[sl, P2])
             dW[sl, C, C] = d11; fW[sl, C, C] = f11; dW[sl, C, P2] = d13
             dW[sl, P2, C] = d31; fW[sl, P2, C] = f31; dW[sl, P2, P2] = d33
 
-        def east(rows, eps, tr, sl):
+        def east(eps, tr, sl):
             d11, f11, d13 = self._cation(eps, tr, cE[sl, C], gE[sl, P2])
             d31, f31, d33 = self._current(eps, tr, cE[sl, C], gE[sl, P2])
             dE[sl, C, C] = d11; fE[sl, C, C] = f11; dE[sl, C, P2] = d13
@@ -164,35 +148,31 @@ class Assembler:
         def flux_E(sl, row, col_c):
             return fE[sl, row, col_c] * cE[sl, col_c] + dE[sl, row, col_c] * gE[sl, col_c]
 
+        # D-11: the residual's ionic current leaves out the diffusion current
         def current_W(sl):
-            v = fW[sl, P2, P2] * cW[sl, P2] + dW[sl, P2, P2] * gW[sl, P2]
-            if self.full_current:
-                v = v + dW[sl, P2, C] * gW[sl, C]
-            return v
+            return fW[sl, P2, P2] * cW[sl, P2] + dW[sl, P2, P2] * gW[sl, P2]
 
         def current_E(sl):
-            v = fE[sl, P2, P2] * cE[sl, P2] + dE[sl, P2, P2] * gE[sl, P2]
-            if self.full_current:
-                v = v + dE[sl, P2, C] * gE[sl, C]
-            return v
+            return fE[sl, P2, P2] * cE[sl, P2] + dE[sl, P2, P2] * gE[sl, P2]
 
         eps, eps_sep, sig = p.eps, p.eps_sep, p.sigma
         tS, tC = self.tr_sep, self.tr_cat
+        eps_face = eps      # D-2: the separator faces next to the boundary nodes use the cathode porosity
 
         # ---- node 0: Li-foil face -------------------------------------------------
         j0 = slice(0, 1)
-        d11, f11, d13 = self._cation(self.eps_sep_face, tS, cE[j0, C], gE[j0, P2])
+        d11, f11, d13 = self._cation(eps_face, tS, cE[j0, C], gE[j0, P2])
         dE[j0, C, C] = d11; fE[j0, C, C] = f11; dE[j0, C, P2] = d13
         g[j0, C] = -I / F + (dE[j0, C, C] * gE[j0, C] + fE[j0, C, C] * cE[j0, C])
         rj[j0, CS, CS] = 0.0 - 1.0 * p.vf_AM / dt
-        dE[j0, P1, P1] = -(1.0 - self.eps_sep_face) * sig
-        g[j0, P1] = self.phi1_row_sign * dE[j0, P1, P1] * gE[j0, P1]
+        dE[j0, P1, P1] = -(1.0 - eps_face) * sig
+        g[j0, P1] = -dE[j0, P1, P1] * gE[j0, P1]      # D-1: the sign is wrong
         rj[j0, P2, P2] = 1.0
         g[j0, P2] = 0.0 - c[j0, P2]
 
         # ---- separator interior ----------------------------------------------------
         js = slice(1, s)
-        west(None, eps_sep, tS, js); east(None, eps_sep, tS, js)
+        west(eps_sep, tS, js); east(eps_sep, tS, js)
         rj[js, C, C] = -(eps_sep / dt * m.dx[js])
         g[js, C] = 0.0 - flux_W(js, C, C) + flux_E(js, C, C)
         rj[js, CS, CS] = -(1.0 * (1.0 - eps_sep) / dt)
@@ -202,9 +182,9 @@ class Assembler:
 
         # ---- separator/cathode interface ------------------------------------------
         ji = slice(s, s + 1)
-        west(None, self.eps_sep_face, tS, ji); east(None, eps, tC, ji)
+        west(eps_face, tS, ji); east(eps, tC, ji)
         g[ji, C] = 0.0 - flux_W(ji, C, C) + flux_E(ji, C, C)
-        dW[ji, P1, P1] = -(1.0 - self.eps_sep_face) * sig; dE[ji, P1, P1] = -(1.0 - eps) * sig
+        dW[ji, P1, P1] = -(1.0 - eps_face) * sig; dE[ji, P1, P1] = -(1.0 - eps) * sig
         g[ji, P1] = 0.0 - flux_W(ji, P1, P1) + flux_E(ji, P1, P1)
         g[ji, P2] = 0.0 - current_W(ji) + current_E(ji)
 
@@ -217,7 +197,7 @@ class Assembler:
         # ---- cathode interior -------------------------------------------------------
         jc = slice(s + 1, nj - 1)
         dxc = m.dx[jc]
-        west(None, eps, tC, jc); east(None, eps, tC, jc)
+        west(eps, tC, jc); east(eps, tC, jc)
         rj[jc, C, :] = (a * dI[jc] / F) * dxc[:, None]
         rj[jc, C, C] = (a * dI[jc, C] / F) * dxc - (eps / dt) * dxc
         g[jc, C] = -((a * i[jc] / F) * dxc) - flux_W(jc, C, C) + flux_E(jc, C, C)
@@ -229,13 +209,11 @@ class Assembler:
 
         # ---- current collector --------------------------------------------------------
         jn = slice(nj - 1, nj)
-        west(None, eps, tC, jn)
+        west(eps, tC, jn)
         g[jn, C] = 0.0 - dW[jn, C, C] * gW[jn, C] - fW[jn, C, C] * cW[jn, C]
         dW[jn, P1, P1] = -(1.0 - eps) * sig
         g[jn, P1] = I - dW[jn, P1, P1] * gW[jn, P1]
         g[jn, P2] = 0.0 - dW[jn, P2, C] * gW[jn, C] - fW[jn, P2, C] * cW[jn, C]
-        # the collector row has no east face; clear the west-only helpers' unused rows
-        # (west() also set cation/current coefficients, which is what this row needs)
 
         # ---- convert to BAND blocks -------------------------------------------------------
         aW, aE, bW, bE = (v[:, None, None] for v in (m.aW, m.aE, m.bW, m.bE))

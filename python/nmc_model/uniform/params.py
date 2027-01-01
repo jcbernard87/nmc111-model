@@ -8,6 +8,7 @@ float32 before being used in double-precision arithmetic (deviation D-4).
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, fields, replace
 from typing import Optional
 
@@ -26,8 +27,6 @@ def check_dt_mode(p):
         raise ValueError("restart files need mode='corrected'")
     if (p.columns or p.profile_file) and p.mode != "corrected":
         raise ValueError("columns and profiles need mode='corrected'")
-    if p.profile_every < 0:
-        raise ValueError(f"profile_every must be at least 0, got {p.profile_every}")
     if p.dt_mode not in DT_MODES:
         raise ValueError(f"dt_mode must be one of {DT_MODES}, got {p.dt_mode!r}")
     if p.dt_mode == "adaptive" and p.mode != "corrected":
@@ -37,6 +36,32 @@ def check_dt_mode(p):
 def f32(x: float) -> float:
     """Round to the nearest single-precision value, returned as a Python float."""
     return float(np.float32(x))
+
+
+def check_values(p, *, positive=(), not_negative=(), fraction=(), at_least=()):
+    """The named parameters are finite and in range; fraction: above 0, below 1; at_least: (name, smallest)."""
+    for f in fields(p):
+        x = getattr(p, f.name)
+        if isinstance(x, float) and not math.isfinite(x):
+            raise ValueError(f"{f.name} must be finite, got {x}")
+    for names, ok, rule in ((positive, lambda x: x > 0, "positive"), (not_negative, lambda x: x >= 0, "0 or more"),
+                            (fraction, lambda x: 0 < x < 1, "between 0 and 1")):
+        for name in names:
+            if not ok(getattr(p, name)):
+                raise ValueError(f"{name} must be {rule}, got {getattr(p, name)}")
+    for name, smallest in at_least:
+        if getattr(p, name) < smallest:
+            raise ValueError(f"{name} must be at least {smallest}, got {getattr(p, name)}")
+
+
+def check_limits(p):
+    """The limits and tolerances fit together (the parameters every model of this package has)."""
+    if p.V_min >= p.V_max:
+        raise ValueError(f"V_min must be below V_max, got {p.V_min} and {p.V_max}")
+    if p.rtol == 0 and p.atol == 0:
+        raise ValueError("rtol and atol must not both be 0")
+    if p.dt_min > (p.dt_max or p.write_interval):
+        raise ValueError(f"dt_min must be at most dt_max (write_interval if that is 0), got {p.dt_min}")
 
 
 @dataclass(frozen=True)
@@ -110,6 +135,26 @@ class Params:
     mode: str = "faithful"
 
     def __post_init__(self):
+        self.validate()
+
+    def validate(self) -> None:
+        """Raise ValueError for values no run can use. The Fortran and C++ programs make the same checks."""
+        check_values(
+            self,
+            positive=("L_cath_um", "L_sep", "tau_sep", "D", "c_bulk", "z_plus", "sigma", "M", "rho", "Q_th", "R_p",
+                      "k_rxn", "alpha_a", "alpha_c", "D_c", "k_Li", "c_Li_ref", "R", "T", "F", "cs_init",
+                      "t_max", "fd_step", "newton_tol", "dt_min", "write_interval"),
+            not_negative=("rtol", "atol", "dt_max", "kappa_bg"),
+            fraction=("eps", "t_plus"),
+            at_least=(("sep_node", 3), ("n_steps", 1), ("newton_max_iter", 1), ("cycles", 1), ("profile_every", 0)))
+        for name in ("eps_sep", "eps_AM"):
+            if not 0 < getattr(self, name) <= 1:
+                raise ValueError(f"{name} must be above 0 and at most 1, got {getattr(self, name)}")
+        if self.z_minus >= 0:
+            raise ValueError(f"z_minus must be negative, got {self.z_minus}")
+        if self.nj - self.sep_node < 3:
+            raise ValueError(f"nj - sep_node must be at least 3, got {self.nj - self.sep_node}")
+        check_limits(self)
         if self.mode not in MODES:
             raise ValueError(f"mode must be 'faithful' or 'corrected', got {self.mode!r}")
         check_dt_mode(self)

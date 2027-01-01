@@ -23,6 +23,7 @@ program nmc
 
     ! ---------------- parameters (defaults = original research code) ----------------
     character(len=16) :: particle_model = 'uniform'    ! 'uniform', 'crystal' or 'agglomerate'
+    character(len=:), allocatable :: given_names       ! every name in the input file, between blanks
     character(len=16) :: crystal_shape = 'sphere'      ! crystal model: 'sphere', 'cylinder' or 'slab'
     real(dp) :: D_c = 5.162e-12_dp                     ! crystal model: solid diffusivity [cm2/s] (the original's diff_c)
     integer  :: nj_crystal = 21                        ! crystal model: nodes across a crystal (center and surface included)
@@ -77,11 +78,9 @@ program nmc
 
     ! ---------------- derived quantities and mode switches ----------------
     logical  :: faithful
-    real(dp) :: lit36, x_max, spec_a, tortuosity, i_spec, i_app, eps_sep_face, phi1_sign
-    logical  :: full_current
+    real(dp) :: lit36, x_max, spec_a, tortuosity, i_spec, i_app
     real(dp) :: dcat_s, dan_s, ucat_s, uan_s, dcat_c, dan_c, ucat_c, uan_c
     real(dp) :: mass_area, i_1C, vf_AM   ! vf_AM: active volume fraction
-    real(dp), parameter :: THETA_REG = 1.0e-6_dp       ! D-13 regularization threshold
 
     ! ---------------- agglomerate model (particle_model = 'agglomerate') ----------------
     integer  :: nja = 33                          ! nodes along an agglomerate radius
@@ -157,94 +156,22 @@ program nmc
     input_file = 'nmc.nml'
     if (command_argument_count() >= 1) call get_command_argument(1, input_file)
     call read_input(trim(input_file))
-    if (trim(mode) == 'faithful' .and. (len_trim(restart_read) > 0 .or. len_trim(restart_write) > 0)) then
-        write(error_unit,'(A)') 'restart files need mode=''corrected'''
-        error stop 2
+    call validate()
+    call check_mode()
+    if (trim(particle_model) == 'agglomerate' .and. trim(mode) == 'faithful') then
+        call agg_main()
+        stop
     end if
-    if (trim(mode) == 'faithful' .and. (len_trim(columns) > 0 .or. len_trim(profile_file) > 0)) then
-        write(error_unit,'(A)') 'columns and profiles need mode=''corrected'''
-        error stop 2
-    end if
-    if (profile_every < 0) then
-        write(error_unit,'(A,I0)') 'profile_every must be at least 0, got ', profile_every
-        error stop 2
-    end if
-    ! mesh sizes: the separator and the cathode each need interior nodes, an agglomerate at least four
-    if (sep_node < 3) then
-        write(error_unit,'(A)') 'sep_node must be at least 3'
-        error stop 2
-    end if
-    if (nj - sep_node < 3) then
-        write(error_unit,'(A)') 'nj - sep_node must be at least 3'
-        error stop 2
-    end if
-    if (trim(particle_model) == 'agglomerate' .and. nja < 4) then
-        write(error_unit,'(A)') 'nja must be at least 4'
-        error stop 2
-    end if
-    select case (trim(particle_model))
-    case ('uniform')
-    case ('crystal')
-        if (trim(mode) == 'faithful') then
-            write(error_unit,'(A)') 'particle_model=''crystal'' needs mode=''corrected'''
-            error stop 2
-        end if
-        if (nj_crystal < 4) then
-            write(error_unit,'(A,I0)') 'nj_crystal must be at least 4, got ', nj_crystal
-            error stop 2
-        end if
-        xtal = .true.
-    case ('agglomerate')
-        if (trim(mode) == 'faithful') then
-            call agg_main()
-            stop
-        end if
-        aggc = .true.
-        eps_AM = 0.0_dp            ! the electrode scale has no active material of its own
-        if (k_rxn < 0) k_rxn = 2.5e-6_dp       ! before setup(), which would use the uniform default
-    case default
-        write(error_unit,'(A)') 'particle_model must be ''uniform'', ''crystal'' or ''agglomerate'''
-        error stop 2
-    end select
-    select case (trim(crystal_shape))
-    case ('slab', 'cylinder', 'sphere')
-    case default
-        write(error_unit,'(A)') 'crystal_shape must be one of (''slab'', ''cylinder'', ''sphere''), got '''// &
-            trim(crystal_shape)//''''
-        error stop 2
-    end select
+    call choose_model()
     call setup()
 
     open(newunit=ounit, file=trim(file), status='replace', action='write')
 
-    allocate(c(NV,nj), dc(NV,nj), A(NV,NV,nj), B(NV,NV,nj), Dm(NV,NV,nj), G(NV,nj))
-    c(IC,:) = c_bulk
-    c(IP1,:) = phi1_init
-    c(IP2,:) = phi2_init
-    c(ICS,:) = cs_init
-    dc = 0.0_dp
-    nsolve = 0
-    time = 0.0_dp
-    mAhg = 0.0_dp
-    dt = t_max/real(n_steps, dp)
-    if (aggc) call aggc_setup()
-    call xtal_setup()
-    if (.not. faithful) then                   ! corrected mode: u = ln(c/c_bulk) and the particles' log-odds
-        c(IC,:) = 0.0_dp
-        if (.not. aggc) c(ICS,:) = log((cs_init/cs_max())/(1.0_dp - cs_init/cs_max()))
-        if (xtal) xc = log((cs_init/cs_max())/(1.0_dp - cs_init/cs_max()))
-    end if
-    exit_reason = 'max_steps'
-
+    call initial_state()
     if (faithful) then
         call run_faithful()
     else
-        call parse_protocol()
-        if (len_trim(restart_read) > 0) call read_restart(trim(restart_read))
-        call output_setup()
-        call run_protocol()
-        call output_finish()
-        if (len_trim(restart_write) > 0) call write_restart(trim(restart_write))
+        call run_corrected()
     end if
 
     close(ounit)
@@ -252,6 +179,82 @@ program nmc
         nsolve, ' steps; wrote '//trim(file)
 
 contains
+
+    ! =============================== setting up and running ===============================
+    subroutine check_mode()
+        !! Stop on inputs that faithful mode would ignore.
+        if (trim(mode) == 'faithful' .and. (len_trim(restart_read) > 0 .or. len_trim(restart_write) > 0)) then
+            write(error_unit,'(A)') 'restart files need mode=''corrected'''
+            error stop 2
+        end if
+        if (trim(mode) == 'faithful' .and. (len_trim(columns) > 0 .or. len_trim(profile_file) > 0)) then
+            write(error_unit,'(A)') 'columns and profiles need mode=''corrected'''
+            error stop 2
+        end if
+    end subroutine check_mode
+
+    subroutine choose_model()
+        !! The particle model, and the inputs it needs.
+        select case (trim(particle_model))
+        case ('uniform')
+        case ('crystal')
+            if (trim(mode) == 'faithful') then
+                write(error_unit,'(A)') 'particle_model=''crystal'' needs mode=''corrected'''
+                error stop 2
+            end if
+            if (nj_crystal < 4) then
+                write(error_unit,'(A,I0)') 'nj_crystal must be at least 4, got ', nj_crystal
+                error stop 2
+            end if
+            xtal = .true.
+        case ('agglomerate')
+            aggc = .true.
+            eps_AM = 0.0_dp            ! the electrode scale has no active material of its own
+            if (k_rxn < 0) k_rxn = 2.5e-6_dp       ! before setup(), which would use the uniform default
+        case default
+            write(error_unit,'(A)') 'particle_model must be ''uniform'', ''crystal'' or ''agglomerate'''
+            error stop 2
+        end select
+        select case (trim(crystal_shape))
+        case ('slab', 'cylinder', 'sphere')
+        case default
+            write(error_unit,'(A)') 'crystal_shape must be one of (''slab'', ''cylinder'', ''sphere''), got '''// &
+                trim(crystal_shape)//''''
+            error stop 2
+        end select
+    end subroutine choose_model
+
+    subroutine initial_state()
+        !! The state at time 0, and the work arrays of its linear system.
+        allocate(c(NV,nj), dc(NV,nj), A(NV,NV,nj), B(NV,NV,nj), Dm(NV,NV,nj), G(NV,nj))
+        c(IC,:) = c_bulk
+        c(IP1,:) = phi1_init
+        c(IP2,:) = phi2_init
+        c(ICS,:) = cs_init
+        dc = 0.0_dp
+        nsolve = 0
+        time = 0.0_dp
+        mAhg = 0.0_dp
+        dt = t_max/real(n_steps, dp)
+        if (aggc) call aggc_setup()
+        call xtal_setup()
+        if (.not. faithful) then                   ! corrected mode: u = ln(c/c_bulk) and the particles' log-odds
+            c(IC,:) = 0.0_dp
+            if (.not. aggc) c(ICS,:) = log((cs_init/cs_max())/(1.0_dp - cs_init/cs_max()))
+            if (xtal) xc = log((cs_init/cs_max())/(1.0_dp - cs_init/cs_max()))
+        end if
+        exit_reason = 'max_steps'
+    end subroutine initial_state
+
+    subroutine run_corrected()
+        !! The protocol, from the initial state or a restart file, with its output.
+        call parse_protocol()
+        if (len_trim(restart_read) > 0) call read_restart(trim(restart_read))
+        call output_setup()
+        call run_protocol()
+        call output_finish()
+        if (len_trim(restart_write) > 0) call write_restart(trim(restart_write))
+    end subroutine run_corrected
 
     ! =============================== faithful run ===============================
     subroutine run_faithful()
@@ -307,7 +310,7 @@ contains
     subroutine parse_protocol()
         !! Parse `steps` (docs/protocol.md) and expand it `cycles` times.
         character(len=len(steps)) :: txt, part
-        character(len=64) :: word, key
+        character(len=64) :: word, key, given     ! given: the step's keys so far, between blanks
         integer :: n1, k, pos, semi, cyc, w0, w1, eqp, ios
         real(dp) :: val
         real(dp), allocatable :: tC(:), tV(:), tT(:), tVmin(:), tVmax(:), tImin(:)
@@ -338,7 +341,7 @@ contains
             if (len_trim(part) == 0) cycle
             k = k + 1
             tC(k) = 0.0_dp; tV(k) = 0.0_dp; tT(k) = -1.0_dp; tVmin(k) = V_min; tVmax(k) = V_max; tImin(k) = -1.0_dp
-            hasC = .false.; hasV = .false.
+            hasC = .false.; hasV = .false.; given = ' '
             w0 = 1
             call next_word(part, w0, w1, word)
             select case (lower(word))
@@ -357,8 +360,12 @@ contains
                 key = lower(word(:eqp-1))
                 word = word(eqp+1:)
                 call fix_exponent(word)
+                val = 0.0_dp
                 read(word, *, iostat=ios) val
-                if (ios /= 0) call proto_error(k, 'bad number '//trim(word))
+                if (ios /= 0 .or. verify(trim(word), '+-.0123456789eE') /= 0 .or. .not. ieee_is_finite(val)) &
+                    call proto_error(k, 'bad number '//trim(word))
+                if (index(given, ' '//trim(key)//' ') > 0) call proto_error(k, trim(key)//' appears twice')
+                given = trim(given)//' '//key
                 select case (tk(k))
                 case (K_CC)
                     select case (key)
@@ -386,7 +393,7 @@ contains
             if (tk(k) == K_CV .and. tT(k) < 0 .and. tImin(k) < 0) call proto_error(k, 'cv needs t= or Imin= to end')
             if (tk(k) == K_REST .and. tT(k) < 0) call proto_error(k, 'rest needs t=')
         end do
-        cyc = max(1, cycles)
+        cyc = cycles
         nstep = k*cyc
         allocate(skind(nstep), sC(nstep), sV(nstep), sT(nstep), sVmin(nstep), sVmax(nstep), sImin(nstep))
         skind = [(tk(1:k), n1 = 1, cyc)]
@@ -457,24 +464,9 @@ contains
 
     subroutine run_protocol()
         !! Run the protocol steps in order (docs/protocol.md).
-        integer :: k, nsteps_done
-        real(dp) :: I, h, h_done, t_step, last_write
-        logical :: stopped, ok
-        character(len=16) :: why, reason
-        ! adaptive steps (see driver.py): the next step, the step before this one and its start state
-        logical :: adaptive, have_prev, clipped
-        real(dp) :: h_next, h_max, hp, I_start, err, fac
-        real(dp), allocatable :: c0(:,:), cag0(:,:,:), cp(:,:), cagp(:,:,:), xc0(:,:), xcp(:,:)
-
-        adaptive = trim(dt_mode) == 'adaptive'
-        h_max = write_interval
-        if (dt_max > 0.0_dp) h_max = dt_max
-        allocate(c0(NV,nj), cp(NV,nj))
-        if (aggc) then
-            allocate(cag0, mold=cag)
-            allocate(cagp, mold=cag)
-        end if
-        allocate(xc0(nj_crystal,nlx), xcp(nj_crystal,nlx))
+        integer :: k
+        real(dp) :: I, last_write
+        logical :: finished
 
         I = 0.0_dp
         if (skind(1) == K_CC) I = sC(1)*i_1C
@@ -482,118 +474,152 @@ contains
         call write_row_c(.true., 1)
         if (restarted .and. skind(1) == K_CV) I = I_restart   ! as after the run the restart came from
         last_write = time
-        nsteps_done = 0
-        reason = ''
         do k = 1, nstep
-            t_step = 0.0_dp
-            if (skind(k) == K_CC) then
-                I = sC(k)*i_1C
-            else if (skind(k) == K_REST) then
-                I = 0.0_dp
-            end if
-            h_next = dt
-            have_prev = .false.
-            hp = 0.0_dp
-            do
-                if (adaptive) then
-                    h = min(h_next, h_max, last_write + write_interval - time)
-                    if (sT(k) >= 0) h = min(h, sT(k) - t_step)
-                    clipped = h < h_next
-                    I_start = I
-                    c0 = c
-                    if (aggc) cag0 = cag
-                    if (xtal) xc0 = xc
-                else
-                    h = dt
-                    if (sT(k) >= 0) h = min(dt, sT(k) - t_step)
-                end if
-                if (skind(k) == K_CV) then
-                    call cv_advance(h, sV(k), I, ok, h_done)
-                    stopped = sImin(k) >= 0 .and. abs(I) <= sImin(k)*i_1C
-                    why = 'current_limit'
-                else
-                    i_app = I
-                    call advance(h, h_done, stopped, ok, skind(k) == K_CC, sVmin(k), sVmax(k))
-                    why = 'cutoff_high'
-                    if (stopped) then
-                        if (cell_voltage() <= sVmin(k)) why = 'cutoff_low'
-                    end if
-                end if
-                i_app = I
-                if (.not. ok) then
-                    ! keep the sub-steps completed before the failure: the limit is judged where it was reached
-                    if (skind(k) /= K_CV .and. h_done > 0.0_dp) then
-                        mAhg = mAhg + 1000.0_dp*(I/mass_area)*h_done/3600.0_dp
-                        time = time + h_done
-                        nsteps_done = nsteps_done + 1
-                    end if
-                    call write_row_c(.false., k)
-                    exit_reason = limit_reason()
-                    nsolve = nsteps_done
-                    return
-                end if
-                if (adaptive .and. .not. stopped) then
-                    fac = 2.0_dp
-                    if (have_prev) then
-                        err = local_error(c0, cp, cag0, cagp, xc0, xcp, h_done, hp)
-                        if (err /= 0.0_dp) fac = min(2.0_dp, max(0.2_dp, 0.9_dp/sqrt(err)))
-                        if (err > 1.0_dp .and. h_done > dt_min) then
-                            h_next = max(dt_min, h_done*fac)      ! redo the step, shorter
-                            c = c0
-                            if (aggc) cag = cag0
-                            if (xtal) xc = xc0
-                            I = I_start
-                            i_app = I
-                            cycle
-                        end if
-                    end if
-                    cp = c0
-                    if (aggc) cagp = cag0
-                    if (xtal) xcp = xc0
-                    hp = h_done
-                    have_prev = .true.
-                    if (.not. (clipped .and. fac >= 1.0_dp)) h_next = max(dt_min, h_done*fac)
-                end if
-                mAhg = mAhg + 1000.0_dp*(I/mass_area)*h_done/3600.0_dp
-                time = time + h_done
-                t_step = t_step + h_done
-                nsteps_done = nsteps_done + 1
-                if (any(ieee_is_nan(c)) .or. aggc_nan()) then
-                    call write_row_c(.false., k)
-                    exit_reason = 'nan'
-                    nsolve = nsteps_done
-                    return
-                end if
-                if (stopped .or. (sT(k) >= 0 .and. t_step >= sT(k)*(1.0_dp - 1.0e-12_dp))) then
-                    call write_row_c(.false., k)
-                    last_write = time
-                    if (stopped) then
-                        reason = why
-                    else
-                        reason = 'duration'
-                    end if
-                    exit
-                end if
-                if ((.not. adaptive .and. time - last_write >= write_interval) .or. &
-                    (adaptive .and. time - last_write >= write_interval*(1.0_dp - 1.0e-12_dp))) then
-                    call write_row_c(.false., k)
-                    last_write = time
-                end if
-                if (time >= 99.0_dp*3600.0_dp) then
-                    call write_row_c(.false., k)
-                    exit_reason = 'max_time'
-                    nsolve = nsteps_done
-                    return
-                end if
-            end do
+            call run_step(k, I, last_write, finished)
+            if (.not. finished) return
         end do
-        if (nstep == 1) then
-            exit_reason = reason
-        else
-            exit_reason = 'end_of_protocol'
-        end if
-        nsolve = nsteps_done
+        if (nstep > 1) exit_reason = 'end_of_protocol'
     end subroutine run_protocol
+
+    subroutine run_step(k, I, last_write, finished)
+        !! Protocol step k. exit_reason is why it ended; finished = .false. if the run ends with it.
+        integer, intent(in) :: k
+        real(dp), intent(inout) :: I, last_write     ! current [A/cm2]; time of the last output row [s]
+        logical, intent(out) :: finished
+        logical :: adaptive, stopped, ok, have_prev, clipped, redo
+        character(len=16) :: why
+        ! adaptive steps (see driver.py): the next step, the step before this one and its start state
+        real(dp) :: h, h_done, t_step, h_next, h_max, hp, I_start, write_after
+        real(dp), allocatable :: c0(:,:), cag0(:,:,:), xc0(:,:), cp(:,:), cagp(:,:,:), xcp(:,:)
+
+        allocate(c0(NV,nj), cp(NV,nj), xc0(nj_crystal,nlx), xcp(nj_crystal,nlx))
+        if (aggc) then
+            allocate(cag0, mold=cag)
+            allocate(cagp, mold=cag)
+        end if
+        adaptive = trim(dt_mode) == 'adaptive'
+        h_max = write_interval
+        if (dt_max > 0.0_dp) h_max = dt_max
+        write_after = write_interval
+        if (adaptive) write_after = write_interval*(1.0_dp - 1.0e-12_dp)
+        finished = .false.
+        t_step = 0.0_dp
+        if (skind(k) == K_CC) then
+            I = sC(k)*i_1C
+        else if (skind(k) == K_REST) then
+            I = 0.0_dp
+        end if
+        h_next = dt
+        have_prev = .false.
+        hp = 0.0_dp
+        do
+            if (adaptive) then
+                h = min(h_next, h_max, last_write + write_interval - time)
+                if (sT(k) >= 0) h = min(h, sT(k) - t_step)
+                clipped = h < h_next
+                I_start = I
+                c0 = c
+                if (aggc) cag0 = cag
+                if (xtal) xc0 = xc
+            else
+                h = dt
+                if (sT(k) >= 0) h = min(dt, sT(k) - t_step)
+            end if
+            if (skind(k) == K_CV) then
+                call cv_advance(h, sV(k), I, ok, h_done)
+                stopped = sImin(k) >= 0 .and. abs(I) <= sImin(k)*i_1C
+                why = 'current_limit'
+            else
+                i_app = I
+                call advance(h, h_done, stopped, ok, skind(k) == K_CC, sVmin(k), sVmax(k))
+                why = 'cutoff_high'
+                if (stopped) then
+                    if (cell_voltage() <= sVmin(k)) why = 'cutoff_low'
+                end if
+            end if
+            i_app = I
+            if (.not. ok) then
+                ! keep the sub-steps completed before the failure: the limit is judged where it was reached
+                if (skind(k) /= K_CV .and. h_done > 0.0_dp) call count_step(I, h_done)
+                call write_row_c(.false., k)
+                exit_reason = limit_reason()
+                return
+            end if
+            if (adaptive .and. .not. stopped) then
+                call adapt_step(h_done, clipped, c0, cag0, xc0, cp, cagp, xcp, hp, have_prev, h_next, redo)
+                if (redo) then
+                    c = c0
+                    if (aggc) cag = cag0
+                    if (xtal) xc = xc0
+                    I = I_start
+                    i_app = I
+                    cycle
+                end if
+            end if
+            call count_step(I, h_done)
+            t_step = t_step + h_done
+            if (any(ieee_is_nan(c)) .or. aggc_nan()) then
+                call write_row_c(.false., k)
+                exit_reason = 'nan'
+                return
+            end if
+            if (stopped .or. (sT(k) >= 0 .and. t_step >= sT(k)*(1.0_dp - 1.0e-12_dp))) then
+                call write_row_c(.false., k)
+                last_write = time
+                exit_reason = 'duration'
+                if (stopped) exit_reason = why
+                finished = .true.
+                return
+            end if
+            if (time - last_write >= write_after) then
+                call write_row_c(.false., k)
+                last_write = time
+            end if
+            if (time >= 99.0_dp*3600.0_dp) then
+                call write_row_c(.false., k)
+                exit_reason = 'max_time'
+                return
+            end if
+        end do
+    end subroutine run_step
+
+    subroutine count_step(I, h)
+        !! The capacity, the time and the number of steps after a step of length h at current I.
+        real(dp), intent(in) :: I, h
+        mAhg = mAhg + 1000.0_dp*(I/mass_area)*h/3600.0_dp
+        time = time + h
+        nsolve = nsolve + 1
+    end subroutine count_step
+
+    subroutine adapt_step(h_done, clipped, c0, cag0, xc0, cp, cagp, xcp, hp, have_prev, h_next, redo)
+        !! The next adaptive step h_next from the local error of the step just made; redo: that error is too large.
+        !! The step becomes the one before the next: its start state goes to cp, cagp and xcp, its length to hp.
+        real(dp), intent(in) :: h_done
+        logical, intent(in) :: clipped
+        real(dp), allocatable, intent(in) :: c0(:,:), cag0(:,:,:), xc0(:,:)
+        real(dp), allocatable, intent(inout) :: cp(:,:), cagp(:,:,:), xcp(:,:)
+        real(dp), intent(inout) :: hp, h_next
+        logical, intent(inout) :: have_prev
+        logical, intent(out) :: redo
+        real(dp) :: err, fac
+        redo = .false.
+        fac = 2.0_dp
+        if (have_prev) then
+            err = local_error(c0, cp, cag0, cagp, xc0, xcp, h_done, hp)
+            if (err /= 0.0_dp) fac = min(2.0_dp, max(0.2_dp, 0.9_dp/sqrt(err)))
+            if (err > 1.0_dp .and. h_done > dt_min) then
+                h_next = max(dt_min, h_done*fac)      ! redo the step, shorter
+                redo = .true.
+                return
+            end if
+        end if
+        cp = c0
+        if (aggc) cagp = cag0
+        if (xtal) xcp = xc0
+        hp = h_done
+        have_prev = .true.
+        if (.not. (clipped .and. fac >= 1.0_dp)) h_next = max(dt_min, h_done*fac)
+    end subroutine adapt_step
 
     real(dp) function local_error(c0, cp, cag0, cagp, xc0, xcp, h, hp)
         !! Backward Euler's local error estimate (driver.py): h/(h + hp) times the weighted RMS of the new state
@@ -783,7 +809,7 @@ contains
             error stop 2
         end if
         open(newunit=u, file=path, status='old', action='read')
-        call check_groups(u)
+        call check_syntax(u)
         rewind(u); read(u, nml=model, iostat=ios, iomsg=msg);       call check(ios, 'model', msg)
         if (trim(particle_model) == 'agglomerate') call agg_defaults()
         rewind(u); read(u, nml=agglomerate, iostat=ios, iomsg=msg); call check(ios, 'agglomerate', msg)
@@ -796,57 +822,158 @@ contains
         rewind(u); read(u, nml=protocol, iostat=ios, iomsg=msg);    call check(ios, 'protocol', msg)
         rewind(u); read(u, nml=output, iostat=ios, iomsg=msg);      call check(ios, 'output', msg)
         close(u)
+        if (trim(particle_model) == 'agglomerate') call check_agg_settings()
     end subroutine read_input
 
-    subroutine check_groups(u)
-        !! Every &group in the file must be one of the program's namelist groups, and appear once (a misspelled
-        !! group would otherwise be skipped silently, and only the first of two groups with one name read).
+    subroutine check_agg_settings()
+        !! Settings of the other models, or (in corrected mode) of the faithful agglomerate model, are an error.
+        character(len=13), parameter :: other(12) = [character(len=13) :: 'eps_am', 'nj_crystal', 'z_plus', &
+            'z_minus', 'r_p', 'crystal_shape', 'd_c', 'phi2_init', 'n_steps', 'd_agg', 'tortuosity_e', 'time_mod']
+        character(len=:), allocatable :: unused
+        integer :: i
+        unused = ''
+        do i = 1, merge(9, 12, trim(mode) == 'faithful')
+            if (index(given_names, ' '//trim(other(i))//' ') > 0) unused = unused//', '//trim(other(i))
+        end do
+        if (len(unused) > 0) call bad_input('the agglomerate model'// &
+            trim(merge(' in corrected mode', '                  ', trim(mode) /= 'faithful'))//' does not use: '//unused(3:))
+    end subroutine check_agg_settings
+
+    subroutine check_syntax(u)
+        !! The file must hold only closed groups of `name = value` entries: known groups, each once; in a group,
+        !! each name once, with one finite value. NAMELIST input accepts or silently skips most other text.
         integer, intent(in) :: u
         character(len=12), parameter :: known(10) = [character(len=12) :: 'model', 'cell', 'electrolyte', &
             'active', 'constants', 'operation', 'numerics', 'protocol', 'output', 'agglomerate']
-        character(len=1024) :: line
-        character(len=64) :: name
-        character(len=1) :: quote
-        logical :: seen(10)
-        integer :: ios, i, j, g
-        seen = .false.
+        logical :: seen(size(known)), comment
+        character(len=1) :: ch, quote
+        character(len=64) :: group, name                ! the open group; the last name in it
+        character(len=:), allocatable :: word, last     ! the word being read; the word before it
+        character(len=:), allocatable :: names          ! the group's names so far, between blanks
+        integer :: ios, g, nwords                       ! nwords: since the group's start or the last '='
+        real(dp) :: x
+        seen = .false.; comment = .false.; quote = ' '
+        group = ' '; name = ' '; names = ' '; word = ''; last = ''; nwords = 0; given_names = ' '
         rewind(u)
         do
-            read(u, '(A)', iostat=ios) line
-            if (ios /= 0) exit
-            quote = ' '
-            i = 1
-            do while (i <= len_trim(line))
-                if (quote /= ' ') then
-                    if (line(i:i) == quote) quote = ' '
-                else if (line(i:i) == '''' .or. line(i:i) == '"') then
-                    quote = line(i:i)
-                else if (line(i:i) == '!') then
-                    exit
-                else if (line(i:i) == '&') then
-                    j = i + 1
-                    do while (j <= len_trim(line))
-                        if (index('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_', line(j:j)) == 0) exit
-                        j = j + 1
-                    end do
-                    name = lower(line(i+1:j-1))
-                    g = findloc(known, name, 1)
-                    if (g == 0) then
-                        write(error_unit,'(A)') 'unknown namelist group &'//trim(name)
-                        error stop 2
-                    end if
-                    if (seen(g)) then                ! only the first of two would be read
-                        write(error_unit,'(A)') 'namelist group &'//trim(name)//' appears twice'
-                        error stop 2
-                    end if
+            read(u, '(A)', advance='no', iostat=ios) ch
+            if (is_iostat_end(ios)) exit
+            if (is_iostat_eor(ios)) then
+                ch = ' '
+                comment = .false.
+            end if
+            if (comment) cycle
+            if (quote /= ' ') then                      ! quoted text is one word
+                if (ch == quote) quote = ' '
+                cycle
+            end if
+            if (index(' ,=/&!''"'//achar(9)//achar(13), ch) == 0) then
+                word = word//ch
+                cycle
+            end if
+            if (len(word) > 0) then                     ! ch ends a word
+                if (word(1:1) == '&') then
+                    group = lower(word(2:))
+                    g = findloc(known, group, 1)
+                    if (g == 0) call bad_input('unknown namelist group &'//trim(group))
+                    if (seen(g)) call bad_input('namelist group &'//trim(group)//' appears twice')
                     seen(g) = .true.
-                    i = j - 1
+                    name = '&'//group; names = ' '; nwords = 0
+                else
+                    if (group == ' ') call bad_input('text outside a namelist group: '//word)
+                    nwords = nwords + 1
+                    last = word
+                    x = 0
+                    read(word, *, iostat=ios) x
+                    if (ios == 0 .and. .not. ieee_is_finite(x)) &
+                        call bad_input(''''//trim(name)//''' must be a finite number, got '//word)
                 end if
-                i = i + 1
-            end do
+                word = ''
+            end if
+            select case (ch)
+            case ('!')
+                comment = .true.
+            case ('&')
+                if (group /= ' ') call bad_input('namelist group &'//trim(group)//' has no closing /')
+                word = '&'
+            case ('''', '"')
+                if (group == ' ') call bad_input('text outside a namelist group: '//ch)
+                quote = ch
+                nwords = nwords + 1
+            case ('=', '/')
+                if (group == ' ') call bad_input('text outside a namelist group: '//ch)
+                ! since the last '=': its value, and before the next '=' that one's name
+                if (nwords /= merge(0, 1, names == ' ') + merge(1, 0, ch == '=')) &
+                    call bad_input('&'//trim(group)//': expected name = value after '//trim(name))
+                nwords = 0
+                if (ch == '/') then
+                    group = ' '
+                    cycle
+                end if
+                name = lower(last)
+                if (index(names, ' '//trim(name)//' ') > 0) &
+                    call bad_input(''''//trim(name)//''' appears twice in &'//trim(group))
+                names = names//trim(name)//' '
+                given_names = given_names//trim(name)//' '
+            end select
         end do
+        if (group /= ' ' .or. len(word) > 0) call bad_input('namelist group &'//trim(group)//' has no closing /')
         rewind(u)
-    end subroutine check_groups
+    end subroutine check_syntax
+
+    subroutine validate()
+        !! Values no run can use are an error, as in the Python package (Params.validate).
+        call need_all([character(len=16) :: &
+                'L_cath_um', 'L_sep', 'tau_sep', 'D', 'c_bulk', 'z_plus', 'M', 'rho', 'Q_th', 'R_p', 'alpha_a', &
+                'alpha_c', 'D_c', 'k_Li', 'c_Li_ref', 'R', 'T', 'F', 'cs_init', 't_max', 'fd_step', &
+                'newton_tol', 'dt_min', 'write_interval', 'R_agg', 'R_xtal', 'time_mod', 'mass_loading', &
+                'mol_vol', 'c0_init', 'dt_s'], &
+            [L_cath_um, L_sep, tau_sep, D, c_bulk, z_plus, M, rho, Q_th, R_p, alpha_a, alpha_c, D_c, k_Li, &
+                c_Li_ref, R, T, F, cs_init, t_max, fd_step, newton_tol, dt_min, write_interval, R_agg, R_xtal, &
+                time_mod, mass_loading, mol_vol, c0_init, dt_s] > 0, 'positive')
+        call need_all([character(len=16) :: 'rtol', 'atol', 'dt_max', 'kappa_bg'], &
+            [rtol, atol, dt_max, kappa_bg] >= 0, '0 or more')
+        call need_all([character(len=16) :: 'eps', 't_plus', 'eps_agg'], &
+            [eps, t_plus, eps_agg] > 0 .and. [eps, t_plus, eps_agg] < 1, 'between 0 and 1')
+        call need_all([character(len=16) :: 'eps_sep', 'eps_AM', 'percent_active'], &
+            [eps_sep, eps_AM, percent_active] > 0 .and. [eps_sep, eps_AM, percent_active] <= 1, 'above 0 and at most 1')
+        call need_all([character(len=16) :: 'sep_node'], [sep_node] >= 3, 'at least 3')
+        call need_all([character(len=16) :: 'n_steps', 'newton_max_iter', 'cycles'], &
+            [n_steps, newton_max_iter, cycles] >= 1, 'at least 1')
+        call need_all([character(len=16) :: 'profile_every'], [profile_every] >= 0, 'at least 0')
+        call need(k_rxn > 0 .or. k_rxn == -1.0_dp, 'k_rxn must be positive')      ! -1: not given
+        call need(sigma > 0 .or. sigma == -1.0_dp, 'sigma must be positive')      ! -1: not given
+        call need(D_agg > 0 .or. D_agg == -1.0_dp, 'D_agg must be positive')
+        call need(tortuosity_e > 0 .or. tortuosity_e == -1.0_dp, 'tortuosity_e must be positive')
+        call need(z_minus < 0, 'z_minus must be negative')
+        call need(nj - sep_node >= 3, 'nj - sep_node must be at least 3')
+        call need(nja >= 4 .or. trim(particle_model) /= 'agglomerate', 'nja must be at least 4')
+        call need(V_min < V_max, 'V_min must be below V_max')
+        call need(rtol > 0 .or. atol > 0, 'rtol and atol must not both be 0')
+        call need(dt_min <= merge(dt_max, write_interval, dt_max > 0), &
+            'dt_min must be at most dt_max (write_interval if that is 0)')
+    end subroutine validate
+
+    subroutine need_all(names, ok, rule)
+        character(len=*), intent(in) :: names(:), rule
+        logical, intent(in) :: ok(:)
+        integer :: i
+        do i = 1, size(ok)
+            call need(ok(i), trim(names(i))//' must be '//rule)
+        end do
+    end subroutine need_all
+
+    subroutine need(ok, msg)
+        logical, intent(in) :: ok
+        character(len=*), intent(in) :: msg
+        if (.not. ok) call bad_input(msg)
+    end subroutine need
+
+    subroutine bad_input(msg)
+        character(len=*), intent(in) :: msg
+        write(error_unit,'(A)') msg
+        error stop 2
+    end subroutine bad_input
 
     subroutine check(ios, group, msg)
         integer, intent(in) :: ios
@@ -898,17 +1025,11 @@ contains
             end if
             lit36 = r32(3.6_dp)
             x_max = r32(0.55_dp)
-            eps_sep_face = eps          ! D-2
-            phi1_sign = -1.0_dp         ! D-1
-            full_current = .false.      ! D-11
         else
             if (k_rxn < 0) k_rxn = 2.5e-6_dp           ! generic defaults (docs/parameters.md)
             if (sigma < 0) sigma = 0.1_dp
             lit36 = 3.6_dp
             x_max = 0.55_dp
-            eps_sep_face = eps_sep
-            phi1_sign = 1.0_dp
-            full_current = .true.
         end if
 
         L_cath = L_cath_um*1.0e-4_dp     ! the uniform original writes 24 * 1.0d-4
@@ -958,7 +1079,7 @@ contains
         end do
     end subroutine setup
 
-    ! =============================== kinetics ===============================
+    ! =============================== faithful mode's kinetics ===============================
     real(dp) function cs_max()
         cs_max = x_max*(rho/M)
     end function cs_max
@@ -968,67 +1089,23 @@ contains
         real(dp), intent(in) :: cc, cs
         real(dp) :: th
         th = (cs/(rho/M))/x_max
-        ocp = u_ref() + R*T/F*log(cc/c_bulk*(1.0_dp - th)/th) + rk_sum(th)
+        ocp = r32(3.8685682447595453_dp) + R*T/F*log(cc/c_bulk*(1.0_dp - th)/th) + rk_sum(th)
     end function ocp
 
-    real(dp) function u_ref()
-        if (faithful) then
-            u_ref = r32(3.8685682447595453_dp)
-        else
-            u_ref = 3.8685682447595453_dp
-        end if
-    end function u_ref
-
     real(dp) function rk_sum(th)
-        !! Redlich-Kister sum; accumulated in single precision in faithful mode (the original's Vint, D-4).
+        !! Redlich-Kister sum, accumulated in single precision (the original's Vint, D-4).
         real(dp), intent(in) :: th
         real(dp), parameter :: AK(0:10) = [-0.2018059457910574_dp, 0.1123408808723528_dp, -0.0483699097647364_dp, &
             0.0231624989428732_dp, -0.0377897311905149_dp, -0.3307806975105846_dp, 0.2392976745148739_dp, &
             0.7787126945566982_dp, -0.2599451275866008_dp, -0.5898456896544948_dp, 0.0520147453263591_dp]
         real(sp) :: vint
-        real(dp) :: vd, ak_k
         integer :: kk
         vint = 0.0_sp
-        vd = 0.0_dp
         do kk = 0, 10
-            ak_k = AK(kk)
-            if (faithful) then
-                ak_k = r32(ak_k)
-                vint = real(vint + ak_k*((2*th - 1)**(kk + 1) - (2*th*kk*(1 - th))/(2*th - 1)**(1 - kk)), sp)
-            else if (kk == 0) then
-                vd = vd + ak_k*(2*th - 1)     ! corrected: the k = 0 term alone (0/0 at theta = 1/2 would give NaN)
-            else
-                vd = vd + ak_k*((2*th - 1)**(kk + 1) - (2*th*kk*(1 - th))/(2*th - 1)**(1 - kk))
-            end if
+            vint = real(vint + r32(AK(kk))*((2*th - 1)**(kk + 1) - (2*th*kk*(1 - th))/(2*th - 1)**(1 - kk)), sp)
         end do
-        if (faithful) then
-            rk_sum = real(vint, dp)
-        else
-            rk_sum = vd
-        end if
+        rk_sum = real(vint, dp)
     end function rk_sum
-
-    subroutine ocp_slopes(cc, cs, du_dc, du_dcs)
-        !! dU/dc and dU/dcs (corrected mode).
-        real(dp), intent(in) :: cc, cs
-        real(dp), intent(out) :: du_dc, du_dcs
-        real(dp), parameter :: AK(0:10) = [-0.2018059457910574_dp, 0.1123408808723528_dp, -0.0483699097647364_dp, &
-            0.0231624989428732_dp, -0.0377897311905149_dp, -0.3307806975105846_dp, 0.2392976745148739_dp, &
-            0.7787126945566982_dp, -0.2599451275866008_dp, -0.5898456896544948_dp, 0.0520147453263591_dp]
-        real(dp) :: th, x, drk, term, rtf
-        integer :: k
-        th = (cs/(rho/M))/x_max
-        x = 2*th - 1
-        rtf = R*T/F
-        drk = 0.0_dp
-        do k = 0, 10
-            term = 2.0_dp*(2*k + 1)*x**k
-            if (k >= 2) term = term - 4.0_dp*k*(k - 1)*th*(1 - th)*x**(k - 2)
-            drk = drk + AK(k)*term
-        end do
-        du_dc = rtf/cc
-        du_dcs = (rtf*(-1.0_dp/(1.0_dp - th) - 1.0_dp/th) + drk)/((rho/M)*x_max)
-    end subroutine ocp_slopes
 
     real(dp) function rate(cc, cs, p1, p2)
         !! Butler-Volmer current density per interfacial area [A/cm2], anodic positive.
@@ -1036,7 +1113,7 @@ contains
         real(dp) :: eta, i0
         eta = p1 - p2 - ocp(cc, cs)
         i0 = F*k_rxn*(cc**alpha_a)*((cs_max() - cs)**alpha_a)*(cs**alpha_c)
-        if (faithful) i0 = r32(i0)     ! D-4: implicitly single precision in the original
+        i0 = r32(i0)     ! D-4: implicitly single precision in the original
         rate = i0*(exp(alpha_a*F*eta/(R*T)) - exp(-(alpha_c*F*eta/(R*T))))
     end function rate
 
@@ -1045,10 +1122,6 @@ contains
         real(dp), intent(in) :: cc, cs, p1, p2
         real(dp), intent(out) :: i, di(NV)
         real(dp) :: h
-        if (.not. faithful) then
-            call rate_derivs_exact(cc, cs, p1, p2, i, di)
-            return
-        end if
         h = fd_step
         i = rate(cc, cs, p1, p2)
         if (cc <= h) then
@@ -1064,46 +1137,6 @@ contains
         di(IP1) = (rate(cc, cs, p1 + h, p2) - rate(cc, cs, p1 - h, p2))/(2.0_dp*h)
         di(IP2) = (rate(cc, cs, p1, p2 + h) - rate(cc, cs, p1, p2 - h))/(2.0_dp*h)
     end subroutine rate_derivs
-
-    subroutine power_reg(x, alpha, delta, g, dg)
-        !! x**alpha, replaced below delta by a C1 quadratic with g(0) = 0 and a finite slope (D-13).
-        real(dp), intent(in) :: x, alpha, delta
-        real(dp), intent(out) :: g, dg
-        real(dp) :: u
-        if (x < delta) then
-            u = x/delta
-            g = delta**alpha*((2.0_dp - alpha)*u + (alpha - 1.0_dp)*u*u)
-            dg = delta**(alpha - 1.0_dp)*((2.0_dp - alpha) + 2.0_dp*(alpha - 1.0_dp)*u)
-        else
-            g = x**alpha
-            dg = alpha*x**(alpha - 1.0_dp)
-        end if
-    end subroutine power_reg
-
-    subroutine rate_derivs_exact(cc, cs, p1, p2, i, di)
-        !! Rate and exact derivatives w.r.t. (c, phi1, phi2, cs); corrected mode (fixes D-6).
-        real(dp), intent(in) :: cc, cs, p1, p2
-        real(dp), intent(out) :: i, di(NV)
-        real(dp) :: rt, aa, bb, eta, i0, ea, ec, di_deta, gv, dgv, gs, dgs, pre, di0, du_dc, du_dcs
-        rt = R*T
-        aa = alpha_a*F/rt
-        bb = alpha_c*F/rt
-        eta = p1 - p2 - ocp(cc, cs)
-        call ocp_slopes(cc, cs, du_dc, du_dcs)
-        call power_reg(cs_max() - cs, alpha_a, THETA_REG*cs_max(), gv, dgv)
-        call power_reg(cs, alpha_c, THETA_REG*cs_max(), gs, dgs)
-        pre = F*k_rxn*(cc**alpha_a)
-        i0 = pre*gv*gs
-        di0 = pre*(gs*(-dgv) + gv*dgs)
-        ea = exp(aa*eta)
-        ec = exp(-bb*eta)
-        i = i0*(ea - ec)
-        di_deta = i0*(aa*ea + bb*ec)
-        di(IC) = alpha_a*i/cc - di_deta*du_dc
-        di(ICS) = di0*(ea - ec) - di_deta*du_dcs
-        di(IP1) = di_deta
-        di(IP2) = -di_deta
-    end subroutine rate_derivs_exact
 
     ! =============================== corrected-mode time step ===============================
     subroutine equilibrate()
@@ -1212,7 +1245,7 @@ contains
         end do
     end subroutine advance
 
-    ! =============================== assembly ===============================
+    ! =============================== faithful mode's assembly ===============================
     subroutine face_coeffs(e, dcat, ucat, dan, uan, cface, gphi2, dd, ff)
         !! Cation-flux (row 1) and ionic-current (row 3) coefficients of one face.
         real(dp), intent(in) :: e, dcat, ucat, dan, uan, cface, gphi2
@@ -1230,9 +1263,10 @@ contains
     subroutine assemble(dt)
         real(dp), intent(in) :: dt
         real(dp) :: dW(NV,NV), dE(NV,NV), fW(NV,NV), fE(NV,NV), rj(NV,NV), gg(NV)
-        real(dp) :: cW(NV), cE(NV), gW(NV), gE(NV), i, di(NV)
+        real(dp) :: cW(NV), cE(NV), gW(NV), gE(NV), i, di(NV), eps_face
         integer :: j, k
 
+        eps_face = eps     ! D-2: the separator faces next to the boundary nodes use the cathode porosity
         A = 0.0_dp; B = 0.0_dp; Dm = 0.0_dp; G = 0.0_dp
         do j = 1, nj
             dW = 0.0_dp; dE = 0.0_dp; fW = 0.0_dp; fE = 0.0_dp; rj = 0.0_dp; gg = 0.0_dp
@@ -1249,13 +1283,13 @@ contains
 
             if (j == 1) then
                 ! ---- Li-foil face ----
-                dE(IC,IC)  = -(eps_sep_face*dcat_s)
-                fE(IC,IC)  = -(eps_sep_face*z_plus*ucat_s*F*gE(IP2))
-                dE(IC,IP2) = -(eps_sep_face*z_plus*ucat_s*F*cE(IC))
+                dE(IC,IC)  = -(eps_face*dcat_s)
+                fE(IC,IC)  = -(eps_face*z_plus*ucat_s*F*gE(IP2))
+                dE(IC,IP2) = -(eps_face*z_plus*ucat_s*F*cE(IC))
                 gg(IC) = -i_app/F + (dE(IC,IC)*gE(IC) + fE(IC,IC)*cE(IC))
                 rj(ICS,ICS) = 0.0_dp - 1.0_dp*vf_AM/dt
-                dE(IP1,IP1) = -(1.0_dp - eps_sep_face)*sigma
-                gg(IP1) = phi1_sign*dE(IP1,IP1)*gE(IP1)
+                dE(IP1,IP1) = -(1.0_dp - eps_face)*sigma
+                gg(IP1) = -dE(IP1,IP1)*gE(IP1)     ! D-1: the sign is wrong
                 rj(IP2,IP2) = 1.0_dp
                 gg(IP2) = 0.0_dp - c(IP2,j)
 
@@ -1274,10 +1308,10 @@ contains
 
             else if (j == s) then
                 ! ---- separator/cathode interface ----
-                call face_coeffs(eps_sep_face, dcat_s, ucat_s, dan_s, uan_s, cW(IC), gW(IP2), dW, fW)
+                call face_coeffs(eps_face, dcat_s, ucat_s, dan_s, uan_s, cW(IC), gW(IP2), dW, fW)
                 call face_coeffs(eps, dcat_c, ucat_c, dan_c, uan_c, cE(IC), gE(IP2), dE, fE)
                 gg(IC) = 0.0_dp - (fW(IC,IC)*cW(IC) + dW(IC,IC)*gW(IC)) + (fE(IC,IC)*cE(IC) + dE(IC,IC)*gE(IC))
-                dW(IP1,IP1) = -(1.0_dp - eps_sep_face)*sigma
+                dW(IP1,IP1) = -(1.0_dp - eps_face)*sigma
                 dE(IP1,IP1) = -(1.0_dp - eps)*sigma
                 gg(IP1) = 0.0_dp - (fW(IP1,IP1)*cW(IP1) + dW(IP1,IP1)*gW(IP1)) &
                                  + (fE(IP1,IP1)*cE(IP1) + dE(IP1,IP1)*gE(IP1))
@@ -1330,10 +1364,9 @@ contains
     end subroutine assemble
 
     real(dp) function current(ff, dd, cf, gf)
-        !! Ionic-current face value used in the residual (D-11: faithful mode omits diffusion).
+        !! Ionic-current face value used in the residual (D-11: without the diffusion current).
         real(dp), intent(in) :: ff(NV,NV), dd(NV,NV), cf(NV), gf(NV)
         current = ff(IP2,IP2)*cf(IP2) + dd(IP2,IP2)*gf(IP2)
-        if (full_current) current = current + dd(IP2,IC)*gf(IC)
     end function current
 
     subroutine solid_row(i, di, dt, rj, gg)
@@ -1521,8 +1554,57 @@ contains
 
     subroutine agg_main()
         !! Faithful agglomerate run (the corrected model is aggc_*).
-        integer :: it, j, l
+        integer :: it, l
 
+        call agg_parameters()
+        call agg_grids()
+        call agg_state()
+
+        open(newunit=un, file=trim(file), status='replace', action='write')
+        tt = 0.0_dp; mAhg = 0.0_dp; last_write = 0     ! last_write_time is uninitialized in the original (D-19)
+        dt_a = dt_nom; stt = 'D'; ramp = 1.0_dp; i_now = 0.0_dp
+        to_electrons = 1.0_dp/rho*M
+        exit_reason = 'max_steps'; nsolve = 0; first = .true.
+
+        do it = 1, int(nsteps)
+            if (it == 1) then
+                call agg_write(.true.)
+            else if ((tt - last_write) >= write_every) then
+                call agg_write(.false.)
+                last_write = int(tt - dt_a)
+            else if (it >= nsteps) then
+                call agg_write(.false.)
+            end if
+            if (cel(IP1,nj) >= 99.0_dp .and. stt == 'C') then
+                call agg_write(.false.); exit_reason = 'end_of_charge'; exit
+            else if (ca(ICS,na,s)*to_electrons >= thr_x) then
+                call agg_write(.false.); exit_reason = 'x_limit'; exit
+            else if (ieee_is_nan(dcel(IC,1))) then
+                call agg_write(.false.); exit_reason = 'nan'; exit
+            else if (tt >= 99.0_dp*3600.0_dp) then
+                call agg_write(.false.); exit_reason = 'max_time'; exit
+            end if
+
+            call agg_step_size()
+            call agg_electrode(dt_a, i_now)
+            mAhg = mAhg + 1000.0_dp*i_specific*dt_a/3600.0_dp
+            call agg_solve(nj, Ael, Bel, Del, Gel, dcel)
+            cel = cel + dcel
+            do l = s, nj
+                call agg_particle(l, dt_a, dcel(ICS,l)/dt_a)
+                call agg_solve(na, Aag, Bag, Dag, Gag, dcag)
+                ca(:,:,l) = ca(:,:,l) + dcag
+            end do
+            nsolve = it
+        end do
+        close(un)
+        write(*,'(A,G0,A,I0,A)') 'faithful agglomerate run, C-rate ', C_rate, ': exit '//trim(exit_reason)// &
+            ' after ', nsolve, ' steps; wrote '//trim(file)
+
+    end subroutine agg_main
+
+    subroutine agg_parameters()
+        !! The inputs as the original holds them, and the quantities derived from them.
         faithful = .true.
         ! ---- single-precision literals of the original (D-4) ----
         R = r32(R); c_bulk = r32(c_bulk); c0_init = r32(c0_init); eps_sep = r32(eps_sep)
@@ -1556,7 +1638,11 @@ contains
         ucat = dcat/(R*T)
         uan = dan/(R*T)
         uagg = D_agg/(R*T)
+    end subroutine agg_parameters
 
+    subroutine agg_grids()
+        !! The electrode's and the agglomerates' control volumes.
+        integer :: j
         ! ---- electrode grid ----
         s = sep_node
         allocate(dx(nj), aW(nj), aE(nj), bW(nj), bE(nj))
@@ -1585,76 +1671,41 @@ contains
         end do
         vol_agg = pi43b*R_agg**3
         area_agg = pi4*R_agg**2
+    end subroutine agg_grids
 
+    subroutine agg_state()
+        !! The state at time 0, and the work arrays of the linear systems.
         allocate(cel(NV,nj), dcel(NV,nj), ca(NV,na,nj), dcag(NV,na), iel(nj))
         allocate(Ael(NV,NV,nj), Bel(NV,NV,nj), Del(NV,NV,nj), Gel(NV,nj))
         allocate(Aag(NV,NV,na), Bag(NV,NV,na), Dag(NV,NV,na), Gag(NV,na))
         cel(IC,:) = c_bulk; cel(IP1,:) = phi1_init; cel(IP2,:) = 0.0_dp; cel(ICS,:) = cs_init
         ca(IC,:,:) = c0_init; ca(ICS,:,:) = cs_init; ca(IP1,:,:) = phi1_init; ca(IP2,:,:) = 0.0_dp
         dcel = 0.0_dp
+    end subroutine agg_state
 
-        open(newunit=un, file=trim(file), status='replace', action='write')
-        tt = 0.0_dp; mAhg = 0.0_dp; last_write = 0     ! last_write_time is uninitialized in the original (D-19)
-        dt_a = dt_nom; stt = 'D'; ramp = 1.0_dp; i_now = 0.0_dp
-        to_electrons = 1.0_dp/rho*M
-        exit_reason = 'max_steps'; nsolve = 0; first = .true.
+    subroutine agg_step_size()
+        !! The next time step, and the current's ramp over the first steps.
+        if (stt == 'R') then
+            dt_a = dt_a*1.0001_dp
+        else if (cel(IC,nj) <= thr_dep) then
+            dt_a = real(real(tmx, sp)/(real(nsteps, sp)*10.0_sp), dp)
+        else if (cel(IC,nj) <= thr_dep2) then      ! never reached, as in the original (D-21)
+            dt_a = real(real(tmx, sp)/(real(nsteps, sp)*100.0_sp), dp)
+        else
+            dt_a = dt_nom
+        end if
+        tt = tt + dt_a
 
-        do it = 1, int(nsteps)
-            if (it == 1) then
-                call agg_write(.true.)
-            else if ((tt - last_write) >= write_every) then
-                call agg_write(.false.)
-                last_write = int(tt - dt_a)
-            else if (it >= nsteps) then
-                call agg_write(.false.)
-            end if
-            if (cel(IP1,nj) >= 99.0_dp .and. stt == 'C') then
-                call agg_write(.false.); exit_reason = 'end_of_charge'; exit
-            else if (ca(ICS,na,s)*to_electrons >= thr_x) then
-                call agg_write(.false.); exit_reason = 'x_limit'; exit
-            else if (ieee_is_nan(dcel(IC,1))) then
-                call agg_write(.false.); exit_reason = 'nan'; exit
-            else if (tt >= 99.0_dp*3600.0_dp) then
-                call agg_write(.false.); exit_reason = 'max_time'; exit
-            end if
-
-            if (stt == 'R') then
-                dt_a = dt_a*1.0001_dp
-            else if (cel(IC,nj) <= thr_dep) then
-                dt_a = real(real(tmx, sp)/(real(nsteps, sp)*10.0_sp), dp)
-            else if (cel(IC,nj) <= thr_dep2) then
-                dt_a = real(real(tmx, sp)/(real(nsteps, sp)*100.0_sp), dp)
-            else
-                dt_a = dt_nom
-            end if
-            tt = tt + dt_a
-
-            if (ramp == 1.0_dp) then
-                i_now = i_final/50.0_dp
-                ramp = 2.0_dp
-            else if (ramp == 2.0_dp .and. abs(i_now*1.5_dp) < abs(i_final)) then
-                i_now = i_now*1.5_dp
-            else
-                i_now = i_final
-                ramp = 0.0_dp
-            end if
-
-            call agg_electrode(dt_a, i_now)
-            mAhg = mAhg + 1000.0_dp*i_specific*dt_a/3600.0_dp
-            call agg_solve(nj, Ael, Bel, Del, Gel, dcel)
-            cel = cel + dcel
-            do l = s, nj
-                call agg_particle(l, dt_a, dcel(ICS,l)/dt_a)
-                call agg_solve(na, Aag, Bag, Dag, Gag, dcag)
-                ca(:,:,l) = ca(:,:,l) + dcag
-            end do
-            nsolve = it
-        end do
-        close(un)
-        write(*,'(A,G0,A,I0,A)') 'faithful agglomerate run, C-rate ', C_rate, ': exit '//trim(exit_reason)// &
-            ' after ', nsolve, ' steps; wrote '//trim(file)
-
-    end subroutine agg_main
+        if (ramp == 1.0_dp) then
+            i_now = i_final/50.0_dp
+            ramp = 2.0_dp
+        else if (ramp == 2.0_dp .and. abs(i_now*1.5_dp) < abs(i_final)) then
+            i_now = i_now*1.5_dp
+        else
+            i_now = i_final
+            ramp = 0.0_dp
+        end if
+    end subroutine agg_step_size
 
 
     subroutine agg_write(header)
@@ -2644,49 +2695,18 @@ contains
         logical, intent(out) :: ok
         integer :: nc, ntot, k, l, j, q, kk, fl, st
         real(dp) :: c_old(NV,nj), xc_old(nj_crystal,nlx), lam, upd, prev, raw, mx, th
-        real(dp) :: y(NV), i, di(NV), w, sgn(3), gcpl(3,nlx), Jce(3,nlx), sc
-        real(dp) :: Rc(nj_crystal), Bc(nj_crystal), Dqx(nj_crystal), Aqx(nj_crystal)
+        real(dp) :: gcpl(3,nlx)
         real(dp) :: A1(1,1,nj_crystal*nlx), B1(1,1,nj_crystal*nlx), D1(1,1,nj_crystal*nlx)
         real(dp) :: rhs(1,nj_crystal*nlx,0:3), sol(1,nj_crystal*nlx,0:3), dxc(nj_crystal,nlx)
         nc = nj_crystal
         ntot = nc*nlx
-        sgn = [-1.0_dp/F, 1.0_dp, -1.0_dp]           ! reaction sign in rows IC, IP1, IP2
         c_old = c
         xc_old = xc
         ok = .false.
         prev = huge(1.0_dp)
         do k = 1, newton_max_iter
             call lel_assemble(c, c_old, h, i_app, .false.)
-            rhs = 0.0_dp
-            do l = 1, nlx
-                j = s + l
-                y = c(:,j)
-                y(ICS) = xc(nc,l)
-                call lrate(y, .false., i, di)
-                w = a_xt*dx(j)
-                do fl = 1, 3
-                    G(fl,j) = G(fl,j) - (w*i)*sgn(fl)
-                    B(fl,1:3,j) = B(fl,1:3,j) + (w*sgn(fl))*di(1:3)
-                    gcpl(fl,l) = (w*di(ICS))*sgn(fl)
-                    Jce(fl,l) = xtal_AR*di(fl)/F
-                end do
-                call xtal_rows(l, h, xc_old(:,l), Rc, Bc, Dqx, Aqx)
-                Rc(nc) = Rc(nc) + xtal_AR*i/F
-                Bc(nc) = Bc(nc) + xtal_AR*di(ICS)/F
-                do q = 1, nc
-                    sc = abs(Bc(q))
-                    if (sc == 0.0_dp) sc = 1.0_dp
-                    A1(1,1,(l-1)*nc+q) = Aqx(q)/sc
-                    B1(1,1,(l-1)*nc+q) = Bc(q)/sc
-                    D1(1,1,(l-1)*nc+q) = Dqx(q)/sc
-                    rhs(1,(l-1)*nc+q,0) = -Rc(q)/sc
-                    if (q == nc) then
-                        do kk = 1, 3
-                            rhs(1,(l-1)*nc+q,kk) = -Jce(kk,l)/sc
-                        end do
-                    end if
-                end do
-            end do
+            call assemble_crystals(h, xc_old, A1, B1, D1, rhs, gcpl)
             do kk = 0, 3
                 call band_solve(1, ntot, A1, B1, D1, rhs(:,:,kk), sol(:,:,kk), st)
                 if (st /= BAND_OK) exit
@@ -2741,6 +2761,50 @@ contains
         c = c_old
         xc = xc_old
     end subroutine xtal_newton
+
+    subroutine assemble_crystals(h, xc_old, A1, B1, D1, rhs, gcpl)
+        !! The crystals' rows, stacked into one tridiagonal system (A1, B1, D1) with four right-hand sides: the update
+        !! and the responses to u, phi1 and phi2. The surface reaction also enters the electrode's B and G;
+        !! gcpl = d(electrode rows)/d(surface s).
+        real(dp), intent(in) :: h, xc_old(nj_crystal,nlx)
+        real(dp), intent(out) :: A1(1,1,nj_crystal*nlx), B1(1,1,nj_crystal*nlx), D1(1,1,nj_crystal*nlx)
+        real(dp), intent(out) :: rhs(1,nj_crystal*nlx,0:3), gcpl(3,nlx)
+        integer :: nc, l, j, q, kk, fl
+        real(dp) :: y(NV), i, di(NV), w, sgn(3), Jce(3,nlx), sc
+        real(dp) :: Rc(nj_crystal), Bc(nj_crystal), Dqx(nj_crystal), Aqx(nj_crystal)
+        nc = nj_crystal
+        sgn = [-1.0_dp/F, 1.0_dp, -1.0_dp]           ! reaction sign in rows IC, IP1, IP2
+        rhs = 0.0_dp
+        do l = 1, nlx
+            j = s + l
+            y = c(:,j)
+            y(ICS) = xc(nc,l)
+            call lrate(y, .false., i, di)
+            w = a_xt*dx(j)
+            do fl = 1, 3
+                G(fl,j) = G(fl,j) - (w*i)*sgn(fl)
+                B(fl,1:3,j) = B(fl,1:3,j) + (w*sgn(fl))*di(1:3)
+                gcpl(fl,l) = (w*di(ICS))*sgn(fl)
+                Jce(fl,l) = xtal_AR*di(fl)/F
+            end do
+            call xtal_rows(l, h, xc_old(:,l), Rc, Bc, Dqx, Aqx)
+            Rc(nc) = Rc(nc) + xtal_AR*i/F
+            Bc(nc) = Bc(nc) + xtal_AR*di(ICS)/F
+            do q = 1, nc
+                sc = abs(Bc(q))
+                if (sc == 0.0_dp) sc = 1.0_dp
+                A1(1,1,(l-1)*nc+q) = Aqx(q)/sc
+                B1(1,1,(l-1)*nc+q) = Bc(q)/sc
+                D1(1,1,(l-1)*nc+q) = Dqx(q)/sc
+                rhs(1,(l-1)*nc+q,0) = -Rc(q)/sc
+                if (q == nc) then
+                    do kk = 1, 3
+                        rhs(1,(l-1)*nc+q,kk) = -Jce(kk,l)/sc
+                    end do
+                end if
+            end do
+        end do
+    end subroutine assemble_crystals
 
     function crystal_thetas() result(th)
         !! Surface and volume-mean theta of the first (separator side) and last (collector side) crystal.

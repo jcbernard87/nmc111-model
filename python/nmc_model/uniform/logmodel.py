@@ -7,22 +7,17 @@ and without clipping. Faithful mode keeps the original formulation (model.py).
 """
 from __future__ import annotations
 
-import math
-
 import numpy as np
 
-import bandsolver
-
-from ..driver import SolverFailure
-from ..logcore import (DIVERGED, physical_update, N, P1, P2, S, U, Electrode, LogKinetics, Transport, bounded,
-                       converged, equilibrate, logit)
-from ..logcore import sigmoid
+from ..driver import limit_reason
+from ..logcore import N, P1, P2, S, U, Electrode, LogKinetics, Transport, logit, sigmoid
+from ..particles import ParticleModel
 from . import kinetics
 from .model import make_mesh
 from .params import Params
 
 
-class LogUniformModel:
+class LogUniformModel(ParticleModel):
     def __init__(self, p: Params):
         self.p = p
         self.mesh = make_mesh(p)
@@ -50,27 +45,6 @@ class LogUniformModel:
         """Particle concentration [mol/cm3] (nj,); meaningful at the cathode nodes s .. nj-1."""
         return self.cs_max * sigmoid(x[:, S])
 
-    def newton_step(self, old: np.ndarray, dt: float, I: float, *, backend: str = "fortran",
-                    start=None, history=None) -> np.ndarray:
-        p = self.p
-        x = (old if start is None else start).copy()
-        prev = math.inf
-        for _ in range(p.newton_max_iter):
-            R, A, B, D = self.el.residual_and_blocks(x, old, dt, I)
-            A, B, D, G = equilibrate(A, B, D, -R)
-            try:
-                dx = bandsolver.solve(A, B, D, G, backend=backend)
-            except (bandsolver.NonFiniteError, bandsolver.SingularBlockError) as e:
-                raise SolverFailure(str(e)) from e
-            lam = bounded((dx,))
-            raw = float(np.max(np.abs(dx)))
-            x = x + lam * dx
-            upd = physical_update(x, dx)
-            if history is not None:
-                history.append(upd)
-            if not math.isfinite(raw) or raw > DIVERGED:
-                break
-            if lam == 1.0 and converged(upd, prev, p.newton_tol):
-                return x
-            prev = upd
-        raise SolverFailure("Newton did not converge")
+    def limit_reason(self, x):
+        th = sigmoid(x[self.mesh.s:, S])
+        return limit_reason(float(self.conc(x).min()), self.p.c_bulk, float(th.min()), float(th.max()))

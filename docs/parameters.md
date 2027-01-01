@@ -4,6 +4,8 @@ These are the values in the original research code. Line references are as in [m
 
 **Fitted values are not distributed.** Some agglomerate-model values were fitted to experiments on a specific cell. This repository shares models, not results or cell data, so those values are not included, and the table marks them **private**. Faithful mode of the agglomerate model therefore needs them as inputs (`D_agg`, `k_rxn`, `tortuosity_e`, `mass_loading`); the programs stop if they are missing. The public defaults below are generic values.
 
+**Input files** are strict. All three implementations stop with a message if the file holds an unknown or repeated name, a wrong kind of value, or anything else that is not a closed group of `name = value` entries. With `particle_model = 'agglomerate'` that includes settings of the other two models (`eps_AM`, `nj_crystal`, `z_plus`, `z_minus`, `R_p`, `crystal_shape`, `D_c`, `phi2_init`, `n_steps`) and, in corrected mode, those of the original agglomerate program (`D_agg`, `tortuosity_e`, `time_mod`).
+
 ## Uniform-particle model (`NMC111_Electrode_Crystal.f95`)
 
 Same parameter set and meaning as lfp-model ([its parameters.md](https://github.com/jcbernard87/lfp-model/blob/main/docs/parameters.md)), except:

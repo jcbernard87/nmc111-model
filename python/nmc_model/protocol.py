@@ -7,6 +7,7 @@ C_rate, V_min, V_max, steps and cycles.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Optional
 
@@ -24,6 +25,16 @@ class Step:
     Vmin: float = 0.0
     Vmax: float = 0.0
     Imin: Optional[float] = None    # cv: end when |I| <= Imin (C-rate)
+
+
+def _number(text: str, n: int) -> float:
+    try:
+        value = float(text.lower().replace("d", "e"))
+    except ValueError:
+        value = math.nan
+    if not math.isfinite(value) or "_" in text:
+        raise ValueError(f"step {n}: bad number {text!r}")
+    return value
 
 
 def parse(text: str, p) -> list[Step]:
@@ -45,7 +56,9 @@ def parse(text: str, p) -> list[Step]:
             k = k.lower()
             if k not in _KEYS[kind]:
                 raise ValueError(f"step {n}: {kind} does not take {k!r}")
-            kv[k] = float(v.lower().replace("d", "e"))
+            if k in kv:
+                raise ValueError(f"step {n}: {k!r} appears twice")
+            kv[k] = _number(v, n)
         t = kv.get("t")
         if t is not None and t <= 0:
             raise ValueError(f"step {n}: t must be positive")
@@ -67,4 +80,4 @@ def parse(text: str, p) -> list[Step]:
 
 
 def expand(p) -> list[Step]:
-    return parse(p.steps, p) * max(1, p.cycles)
+    return parse(p.steps, p) * p.cycles

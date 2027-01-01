@@ -21,6 +21,7 @@ import numpy as np
 import bandsolver
 
 from .fnum import f32, powi, powr
+from .output import write_table
 
 C, P1, P2, CS = 0, 1, 2, 3
 N = 4
@@ -74,8 +75,6 @@ class AggParams:
     T: float = 298.0
     F: float = 96485.0
     PI: float = 3.141592654
-    ramp_start: float = 50.0           # the current starts at I/ramp_start ...
-    ramp_factor: float = 1.5           # ... and grows by this factor per step
     fd_step: float = 1.0e-6
     # --- corrected mode only (docs/model.md section 6) ---
     bruggeman: float = -0.5            # electrode tortuosity = eps**bruggeman (the fitted `tortuosity` is faithful only)
@@ -164,7 +163,28 @@ class AggParams:
         return self.Q_th * self.C_rate
 
     def __post_init__(self):
-        from .uniform.params import check_dt_mode
+        self.validate()
+
+    def validate(self) -> None:
+        """Raise ValueError for values no run can use. The Fortran and C++ programs make the same checks."""
+        from .uniform.params import check_dt_mode, check_limits, check_values
+        check_values(
+            self,
+            positive=("thickness_um", "L_sep", "tau_sep", "D0", "c_bulk", "c0_init", "mass_loading", "sigma", "M", "rho",
+                      "mol_vol", "Q_th", "R_agg", "R_xtal", "rxn_k", "alpha_a", "alpha_c", "k_Li", "c_Li_ref", "R", "T",
+                      "F", "cs_init", "t_max", "time_mod", "dt_s", "fd_step", "newton_tol", "dt_min", "write_interval"),
+            not_negative=("rtol", "atol", "dt_max", "kappa_bg"),
+            fraction=("eps", "t_plus", "eps_agg"),
+            at_least=(("sep_node", 3), ("nja", 4), ("newton_max_iter", 1), ("cycles", 1), ("profile_every", 0)))
+        for name in ("eps_sep", "percent_active"):
+            if not 0 < getattr(self, name) <= 1:
+                raise ValueError(f"{name} must be above 0 and at most 1, got {getattr(self, name)}")
+        for name in ("tortuosity", "D_agg"):                   # the original's fitted values: None unless faithful
+            if getattr(self, name) is not None and not getattr(self, name) > 0:
+                raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
+        if self.nj - self.sep_node < 3:
+            raise ValueError(f"nj - sep_node must be at least 3, got {self.nj - self.sep_node}")
+        check_limits(self)
         check_dt_mode(self)
 
     @property
@@ -434,13 +454,12 @@ class Model:
         return A, B, D, g, i
 
     # -------------------------------------------------------------------- agglomerate scale
-    def assemble_agglomerates(self, ca, phi2_electrode, dcs_dt):
+    def assemble_agglomerates(self, ca, phi2_electrode, dcs_dt, dt):
         """Blocks for the agglomerates at every node in ca (shape (nl, nja, 4))."""
         p = self.p
         F, a, ea, sig = p.F, p.spec_a_agg, p.eps_agg, p.sigma
         z, zn = 1.0, -1.0
         F2 = F * F
-        dt = self._dt
         nl, na = ca.shape[:2]
         aW, aE, bW, bE = (np.broadcast_to(v, (nl, na)) for v in self.faces_a)
         cW, cE, gW, gE = _face_values(ca, aW, aE, bW, bE)
@@ -508,26 +527,6 @@ UNITS = ("CDR", "hours", "Volts", "mAh/g", "LixNMC", "LixNMC", "A/cm2", "A/cm2",
          "mol/cm3", "mol/cm3", "Volts", "Volts", "Volts", "A/cm2", "A/cm2", ",")
 
 
-def _fixed(v):
-    return f"{'NaN':>12}" if math.isnan(v) else f"{v:12.5f}"
-
-
-def _sci(v):
-    return f"{'NaN':>15}" if math.isnan(v) else f"{v:15.5E}"
-
-
-def format_header():
-    def row(cols):
-        return (f"{cols[0][:5]:>5} " + " ".join(f"{c[:12]:>12}" for c in cols[1:3]) + " "
-                + " ".join(f"{c[:15]:>15}" for c in cols[3:]))
-    return row(HEADER) + "\n" + row(UNITS) + "\n"
-
-
-def format_row(r):
-    state, t, v, *rest = r
-    return f"{state:>5} {_fixed(t)} {_fixed(v)} " + " ".join(_sci(x) for x in rest) + "\n"
-
-
 @dataclass
 class Result:
     rows: list = field(default_factory=list)
@@ -542,9 +541,7 @@ class Result:
 
     def write(self, path):
         with open(path, "w") as fh:
-            fh.write(format_header())
-            for r in self.rows:
-                fh.write(format_row(r))
+            write_table(fh, HEADER, UNITS, self.rows, range(len(HEADER)))
 
 
 # ---------------------------------------------------------------------------------- time loop
@@ -621,13 +618,13 @@ def run(p: AggParams, *, max_steps: Optional[int] = None, backend: str = "fortra
             dt = dt * 1.0001
         elif c[-1, C] <= thr_depleted:
             dt = float(f32t / np.float32(np.float32(n_steps) * np.float32(10.0)))
-        elif c[-1, C] <= f32(0.00001):
+        elif c[-1, C] <= f32(0.00001):                   # never reached, as in the original (D-21)
             dt = float(f32t / np.float32(np.float32(n_steps) * np.float32(100.0)))
         else:
             dt = dt_nominal
         t = t + dt
 
-        # current ramp
+        # the original's current ramp: I/50, then 1.5 times more per step
         if ramp == 1.0:
             current = p.i_final / 50.0
             ramp = 2.0
@@ -644,8 +641,7 @@ def run(p: AggParams, *, max_steps: Optional[int] = None, backend: str = "fortra
         c = c + dc
 
         # agglomerate scale, with the electrode solid uptake of this step (D-18)
-        m._dt = dt
-        Aa, Ba, Da, Ga = m.assemble_agglomerates(ca[s:], c[s:, P2], dc[s:, CS] / dt)
+        Aa, Ba, Da, Ga = m.assemble_agglomerates(ca[s:], c[s:, P2], dc[s:, CS] / dt, dt)
         for k in range(nj - s):
             dca = _solve_faithful(Aa[k], Ba[k], Da[k], Ga[k], backend)
             ca[s + k] = ca[s + k] + dca

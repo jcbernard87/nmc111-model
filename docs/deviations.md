@@ -36,7 +36,7 @@ Status values: **candidate** (suspected from the source), **confirmed** (demonst
 | D-7 | U, A | fixed | One linearized solve per time step |
 | D-10 | U | fixed (not ported) | Out-of-bounds read at index (SEP_NODE−NJ)/2 in the output routine |
 | D-11 | U, A | fixed | Diffusion current missing from the ionic-current residual |
-| D-12 | U | fixed | Lithium-foil overpotential (RT/F)·ln(I/i₀): singular at zero current, half the Butler–Volmer slope |
+| D-12 | U | fixed | Lithium-foil overpotential (RT/F)·ln(I/i₀): singular at zero current, half the Butler–Volmer slope. On a charge the logarithm of the negative current is NaN |
 | D-14 | A | fixed | Separator uses the same diffusivity for both ions (t₊ = 0.5) while the cathode uses t₊ = 0.375 |
 | D-15 | A | fixed (author's decision) | Two reaction descriptions for one particle: electrode kinetics on solid-sphere agglomerates fix the uptake, and the agglomerate redistributes it with its own kinetics |
 | D-16 | U, A | kept (reviewed); foil term fixed | The OCP contains a Nernst term in the electrolyte concentration. This is consistent with the electrostatic Φ₂ of the Nernst–Planck equations, not double counting. The cell voltage, however, lacks the matching term of the lithium foil (fixed in corrected mode by referencing 0 V to the foil) |
@@ -44,6 +44,7 @@ Status values: **candidate** (suspected from the source), **confirmed** (demonst
 | D-18 | A | fixed | The electrode and agglomerate scales are solved one after the other, not together |
 | D-19 | A | fixed | The output timer `last_write_time` is never initialized, so which rows are written depends on leftover memory |
 | D-20 | U, A | fixed | The OCP's Redlich-Kister sum evaluates 0/0 in its k = 0 term, 2θk(1−θ)/(2θ−1)^(1−k), at θ = 1/2 exactly, so U is NaN there: a corrected run started at θ = 1/2 stopped at once with `solver_fail` (found 2026-10-04). The term is zero for every θ; corrected mode evaluates the k = 0 term as 2θ − 1 alone, which is bit-identical elsewhere |
+| D-21 | A | kept | The time step is meant to shrink 100 times when the electrolyte at the collector falls to 10⁻⁵ mol/cm³, but the test for 10⁻⁴ comes first and shrinks it 10 times, so the smaller step is never used. Corrected mode does not use this rule |
 
 ## Evidence (T4, instrumented private copies)
 

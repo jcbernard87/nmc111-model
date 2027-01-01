@@ -12,7 +12,7 @@ from pathlib import Path
 from .agglomerate import AggParams
 from .uniform import namelist as _unl
 
-# namelist name -> AggParams field, per group
+# namelist name -> AggParams field, per group (None: a setting of the other models)
 AGG_NAMES = {
     "cell": {"l_cath_um": "thickness_um", "l_sep": "L_sep", "nj": "nj", "sep_node": "sep_node", "eps": "eps",
              "eps_sep": "eps_sep", "tau_sep": "tau_sep", "bruggeman": "bruggeman", "eps_am": None, "nj_crystal": None},
@@ -36,16 +36,7 @@ AGG_NAMES = {
                     "mass_loading": "mass_loading", "percent_active": "percent_active", "mol_vol": "mol_vol",
                     "c0_init": "c0_init", "tau_agg": "tau_agg", "sigma_agg": "sigma_agg", "dt_s": "dt_s"},
 }
-
-
-def _check_mesh(p, model):
-    """The separator and the cathode each need interior nodes, an agglomerate at least four."""
-    if p.sep_node < 3:
-        raise ValueError("sep_node must be at least 3")
-    if p.nj - p.sep_node < 3:
-        raise ValueError("nj - sep_node must be at least 3")
-    if model == "agglomerate" and p.nja < 4:
-        raise ValueError("nja must be at least 4")
+AGG_FAITHFUL_ONLY = ("d_agg", "tortuosity_e", "time_mod")
 
 
 def load(path):
@@ -53,7 +44,7 @@ def load(path):
     text = Path(path).read_text()
     data = _unl.parse(text)
     model = str(data.pop("model", {}).get("particle_model", "uniform")).lower()
-    out_file = data.get("output", {}).get("file", "Time_Voltage.txt")
+    out_file = _unl.typed(data.get("output", {}).get("file", "Time_Voltage.txt"), str, "file")
     if model in ("uniform", "crystal"):
         if "agglomerate" in data:
             raise ValueError("&agglomerate is only for particle_model = 'agglomerate'")
@@ -63,11 +54,12 @@ def load(path):
         if model == "crystal":
             from dataclasses import replace
             p = replace(p, particle_model="crystal")
-        _check_mesh(p, model)
         return p, model, extra.get("file", out_file)
     if model != "agglomerate":
         raise ValueError("particle_model must be 'uniform', 'crystal' or 'agglomerate'")
-    values = {}
+    types = {f.name: f.type for f in fields(AggParams)}
+    values, unused = {}, []
+    corrected = data.get("numerics", {}).get("mode", "corrected") == "corrected"
     for group, entries in data.items():
         if group not in AGG_NAMES:
             raise ValueError(f"unknown namelist group &{group}")
@@ -75,12 +67,15 @@ def load(path):
             if key not in AGG_NAMES[group]:
                 raise ValueError(f"unknown name {key!r} in &{group}")
             name = AGG_NAMES[group][key]
-            if name is not None:
-                values[name] = val
-    types = {f.name: f.type for f in fields(AggParams)}
-    for name, val in list(values.items()):
-        t = str(types[name])
-        values[name] = int(val) if t == "int" else (str(val) if t == "str" else float(val))
+            if key == "file":
+                continue
+            if name is None or (corrected and key in AGG_FAITHFUL_ONLY):
+                unused.append(key)
+            else:
+                values[name] = _unl.typed(val, types[name], key)
+    if unused:
+        raise ValueError(f"the agglomerate model{' in corrected mode' if corrected else ''} does not use: "
+                         + ", ".join(unused))
     mode = values.pop("mode", "corrected")
     if mode not in ("faithful", "corrected"):
         raise ValueError(f"mode must be 'faithful' or 'corrected', got {mode!r}")
@@ -92,12 +87,13 @@ def load(path):
         p = AggParams.faithful(**values)
     else:
         p = AggParams(mode=mode, **values)
-    _check_mesh(p, model)
     return p, model, out_file
 
 
 def run_file(path, out=None):
-    """Run the model an input file describes and write its output file. Returns the result."""
+    """Run the model an input file describes and write its output file. Returns the result.
+
+    Every output file's path is relative to the working folder, as in the Fortran and C++ programs."""
     p, model, out_file = load(path)
     if model == "uniform":
         from .uniform.simulate import run
@@ -108,5 +104,5 @@ def run_file(path, out=None):
     else:
         from .agglomerate_corrected import run_corrected
         r = run_corrected(p)
-    r.write(out or Path(path).parent / out_file)
+    r.write(out or out_file)
     return r

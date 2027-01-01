@@ -87,7 +87,7 @@ This is the lfp-model program with NMC parameters (see [parameters.md](parameter
 - **Splitting.** Each step solves the electrode first, using the agglomerate state from the previous step, then every agglomerate. The two scales are not solved together **[D-18]**.
 
 **Time stepping and control** (A:L604–L722, L558–L593):
-- **Step size:** N_steps = ⌊3600·C_rate·Time_mod⌋ (e.g. about 347 000), Δt = t_max/N_steps with t_max = 72 000 s (about 0.2 s). Δt is reduced ×10 when the collector-node electrolyte concentration is at most 10⁻⁴ mol/cm³. The branch for 10⁻⁵ can never be reached.
+- **Step size:** N_steps = ⌊3600·C_rate·Time_mod⌋ (e.g. about 347 000), Δt = t_max/N_steps with t_max = 72 000 s (about 0.2 s). Δt is reduced ×10 when the collector-node electrolyte concentration is at most 10⁻⁴ mol/cm³. The branch for 10⁻⁵ can never be reached **[D-21]**.
 - **Order within a step:** the time is advanced **before** the solve. The current then ramps up from I/50 by factors of 1.5 over the first steps (`current_ramp`), and the electrode and agglomerate solves follow.
 - **Coulomb counting:** mAh/g is advanced inside the collector-node fill using the *final* current, so the ramp is not counted.
 - **Output and exits:**
