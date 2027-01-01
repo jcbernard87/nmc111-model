@@ -21,6 +21,7 @@ import numpy as np
 import bandsolver
 
 from .fnum import f32, powi, powr
+from .output import write_table
 
 C, P1, P2, CS = 0, 1, 2, 3
 N = 4
@@ -526,26 +527,6 @@ UNITS = ("CDR", "hours", "Volts", "mAh/g", "LixNMC", "LixNMC", "A/cm2", "A/cm2",
          "mol/cm3", "mol/cm3", "Volts", "Volts", "Volts", "A/cm2", "A/cm2", ",")
 
 
-def _fixed(v):
-    return f"{'NaN':>12}" if math.isnan(v) else f"{v:12.5f}"
-
-
-def _sci(v):
-    return f"{'NaN':>15}" if math.isnan(v) else f"{v:15.5E}"
-
-
-def format_header():
-    def row(cols):
-        return (f"{cols[0][:5]:>5} " + " ".join(f"{c[:12]:>12}" for c in cols[1:3]) + " "
-                + " ".join(f"{c[:15]:>15}" for c in cols[3:]))
-    return row(HEADER) + "\n" + row(UNITS) + "\n"
-
-
-def format_row(r):
-    state, t, v, *rest = r
-    return f"{state:>5} {_fixed(t)} {_fixed(v)} " + " ".join(_sci(x) for x in rest) + "\n"
-
-
 @dataclass
 class Result:
     rows: list = field(default_factory=list)
@@ -560,9 +541,7 @@ class Result:
 
     def write(self, path):
         with open(path, "w") as fh:
-            fh.write(format_header())
-            for r in self.rows:
-                fh.write(format_row(r))
+            write_table(fh, HEADER, UNITS, self.rows, range(len(HEADER)))
 
 
 # ---------------------------------------------------------------------------------- time loop
