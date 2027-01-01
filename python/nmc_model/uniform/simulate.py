@@ -17,7 +17,7 @@ import bandsolver
 from . import kinetics
 from .model import Assembler, C, CS, P1, P2
 from .params import Params, f32
-from ..driver import limit_reason as driver_limit, run_protocol
+from ..driver import run_protocol
 
 HEADER = ("State", "Time", "Voltage", "Equivalence", "Anode_Eta", "anode_exchange_c", "Edge_c0")
 UNITS = ("CDR", "hours", "Volts", "electron_equivs", "mV", "mA/cm2", "mol/cm3")
@@ -25,31 +25,6 @@ HEADER_EXTRA = ("Current", "Step", "Li_Nernst")   # corrected mode only
 UNITS_EXTRA = ("mA/cm2", "#", "mV")
 HEADER_CRYSTAL = ("Th_surf_sep", "Th_mean_sep", "Th_surf_col", "Th_mean_col")   # crystal model only
 UNITS_CRYSTAL = ("-", "-", "-", "-")
-
-
-def _fmt_fixed(v: float) -> str:
-    return f"{'NaN':>12}" if math.isnan(v) else f"{v:12.5f}"
-
-
-def _fmt_sci(v: float) -> str:
-    return f"{'NaN':>15}" if math.isnan(v) else f"{v:15.5E}"
-
-
-def format_header(extended: bool = False, crystal: bool = False) -> str:
-    def row(cols):
-        # Fortran A<w> right-justifies shorter strings and keeps the leftmost w characters of longer ones
-        return (f"{cols[0][:5]:>5} " + " ".join(f"{c[:12]:>12}" for c in cols[1:3]) + " "
-                + " ".join(f"{c[:15]:>15}" for c in cols[3:]))
-    h, u = (HEADER + HEADER_EXTRA, UNITS + UNITS_EXTRA) if extended else (HEADER, UNITS)
-    if crystal:
-        h, u = h + HEADER_CRYSTAL, u + UNITS_CRYSTAL
-    return row(h) + "\n" + row(u) + "\n"
-
-
-def format_row(state: str, values) -> str:
-    t, v, *rest = values
-    cols = [f"{x:15d}" if isinstance(x, int) else _fmt_sci(x) for x in rest]
-    return f"{state:>5} {_fmt_fixed(t)} {_fmt_fixed(v)} " + " ".join(cols) + "\n"
 
 
 @dataclass
@@ -66,28 +41,21 @@ class Result:
         h, u = HEADER + HEADER_EXTRA + HEADER_CRYSTAL, UNITS + UNITS_EXTRA + UNITS_CRYSTAL
         return h[:n], u[:n]
 
-    def write_columns(self, fh) -> None:
-        from .. import output
-        n = len(self.rows[0]) if self.rows else 0
-        header, units = self.header_units(n)
-        chosen = output.choose(header[1:], self.columns, "output column")
-        keep = [0, 1] + [header.index(c) for c in chosen if c != "Time"]   # the state and time always
-        output.write_table(fh, header, units, self.rows, keep)
-
     @property
     def array(self) -> np.ndarray:
         """Numeric columns: t [h], V, equivalents, eta [mV], i0 [mA/cm2], c_edge (, I [mA/cm2], step)."""
         return np.array([r[1:] for r in self.rows], dtype=float)
 
     def write(self, path) -> None:
+        from .. import output
+        n = len(self.rows[0]) if self.rows else len(HEADER)
+        header, units = self.header_units(n)
+        keep = range(n)
+        if self.columns:
+            chosen = output.choose(header[1:], self.columns, "output column")
+            keep = [0, 1] + [header.index(c) for c in chosen if c != "Time"]       # the state and time always
         with open(path, "w") as fh:
-            if self.columns:
-                self.write_columns(fh)
-                return
-            n = len(self.rows[0]) if self.rows else 0
-            fh.write(format_header(extended=n > 7, crystal=n > 10))
-            for r in self.rows:
-                fh.write(format_row(r[0], r[1:]))
+            output.write_table(fh, header, units, self.rows, keep)
 
 
 def initial_state(p: Params) -> np.ndarray:
@@ -255,23 +223,21 @@ class UniformStepper:
             self.model = LogUniformModel(p)
         self.p, self.backend = p, backend
         from ..output import ProfileRecorder
-        names = ["c", "phi1", "phi2", "theta"] + (["theta_surf"] if p.particle_model == "crystal" else [])
-        self.recorder = ProfileRecorder(p, names, self.profile)
+        self.recorder = ProfileRecorder(p, ["c", "phi1", "phi2", *self.model.theta_names], self.profile)
 
     def profile(self, c, I):
         """x [um] and the profile variables at every electrode node (nmc_model.output)."""
         m, p = self.model, self.p
-        el = self.electrode(c)
+        el = m.electrode(c)
         s = m.mesh.s
         shift = foil_shift(p, el, I)
         nan = np.full(p.nj, np.nan)
         phi1 = el[:, P1] - shift
         phi1[:s] = np.nan
         vals = {"c": p.c_bulk * np.exp(el[:, 0]), "phi1": phi1, "phi2": el[:, P2] - shift}
-        if hasattr(c, "xc"):
-            th = m.cs(c) / m.cs_max
+        if "theta_surf" in m.theta_names:
             mean, surf = nan.copy(), nan.copy()
-            mean[m.nodes], surf[m.nodes] = th @ (m.cm.V / m.cm.V.sum()), th[:, -1]
+            surf[m.nodes], mean[m.nodes] = m.theta_summary(c)
             vals["theta"], vals["theta_surf"] = mean, surf
         else:
             th = 1.0 / (1.0 + np.exp(-el[:, 3]))
@@ -285,75 +251,37 @@ class UniformStepper:
     def newton_step(self, c, h, I):
         return self.model.newton_step(c, h, I, backend=self.backend)
 
-    # ---- restart files (nmc_model.restart) ----
-    def restart_arrays(self, c):
-        if hasattr(c, "xc"):
-            return [("c", c.x), ("xc", c.xc)]
-        if hasattr(c, "ca"):
-            return [("c", c.c), ("xc", c.ca.reshape(c.ca.shape[0], -1))]
-        return [("c", c)]
+    def flat(self, c):
+        return self.model.flat(c)
 
-    def restart_shapes(self):
-        return {name: a.shape for name, a in self.restart_arrays(self.model.initial_state())}
+    def finite(self, c):
+        return self.model.is_finite(c)
 
-    def from_restart(self, arrays):
-        st = self.model.initial_state()
-        if hasattr(st, "xc"):
-            return type(st)(arrays["c"].copy(), arrays["xc"].copy())
-        if hasattr(st, "ca"):
-            return type(st)(arrays["c"].copy(), arrays["xc"].reshape(st.ca.shape).copy())
-        return arrays["c"].copy()
-
-    @staticmethod
-    def flat(c):
-        """The state as one vector, for the adaptive driver's error estimate."""
-        return np.concatenate((c.x.ravel(), c.xc.ravel())) if hasattr(c, "xc") else c.ravel()
-
-    @staticmethod
-    def electrode(c):
-        return c.x if hasattr(c, "xc") else c
+    def limit_reason(self, c):
+        return self.model.limit_reason(c)
 
     def voltage(self, c, I):
-        return cell_voltage(self.p, self.electrode(c), I)
+        return cell_voltage(self.p, self.model.electrode(c), I)
 
     def row(self, t, c, mAhg, I, k):
         self.recorder.row(t, c, I)
-        r = _row(self.p, t, self.electrode(c), mAhg, I, k)
-        if hasattr(c, "xc"):                     # crystal model: theta at the first and last crystal
-            m = self.model
-            th = m.cs(c) / m.cs_max
-            w = m.cm.V / m.cm.Vtot
-            r = r + (float(th[0, -1]), float(th[0] @ w), float(th[-1, -1]), float(th[-1] @ w))
-        return r
-
-    @staticmethod
-    def finite(c):
-        if hasattr(c, "xc"):
-            return bool(np.all(np.isfinite(c.x)) and np.all(np.isfinite(c.xc)))
-        return bool(np.all(np.isfinite(c)))
-
-    def limit_reason(self, x):
-        if hasattr(x, "xc"):
-            return self.model.limit_reason(x)
-        s = self.model.mesh.s
-        th = self.model.cs(x)[s:] / self.model.cs_max
-        return driver_limit(float(self.model.conc(x).min()), self.p.c_bulk, float(th.min()), float(th.max()))
+        return _row(self.p, t, self.model.electrode(c), mAhg, I, k) + self.model.theta_columns(c)
 
 
 def run_with_restarts(stepper, model: str, result, max_steps=None):
     """run_protocol, from p.restart_read if set, writing p.restart_write if set (nmc_model.restart)."""
     from .. import restart
-    p = stepper.p
+    p, m = stepper.p, stepper.model
     start = None
     if p.restart_read:
-        r = restart.read(p.restart_read, model, stepper.restart_shapes())
-        start = (stepper.from_restart(r["arrays"]), r["t"], r["mAhg"], r["I"])
+        r = restart.read(p.restart_read, model, {k: a.shape for k, a in m.pack(m.initial_state())})
+        start = (m.unpack(r["arrays"]), r["t"], r["mAhg"], r["I"])
     res = run_protocol(stepper, max_steps=max_steps, result=result, start=start)
     res.columns = p.columns
     stepper.recorder.finish(res, p.profile_file)
     if p.restart_write:
         t, mAhg, I = res.end
-        restart.write(p.restart_write, model, t, mAhg, I, stepper.restart_arrays(res.final_state))
+        restart.write(p.restart_write, model, t, mAhg, I, m.pack(res.final_state))
     return res
 
 

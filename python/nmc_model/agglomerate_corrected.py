@@ -30,16 +30,14 @@ from typing import Optional
 
 import numpy as np
 
-import bandsolver
-
 from .agglomerate import AggParams, _AK, _U_REF
-from .driver import SolverFailure, limit_reason
-from .logcore import (DIVERGED, N, P1, P2, S, U, Electrode, LogKinetics, Transport, bounded, converged, equilibrate,
-                      logit, physical_update, sigmoid)
+from .driver import limit_reason
+from .logcore import N, P1, P2, S, U, Electrode, LogKinetics, Transport, logit, physical_update, sigmoid
+from .particles import CondensedModel
 from .uniform import kinetics as ukin
 from .uniform.model import make_mesh
 from .uniform.params import Params as _UParams
-from .uniform.simulate import HEADER, UNITS, Result, format_row
+from .uniform.simulate import HEADER, UNITS, Result
 
 # column names kept for readers of the state arrays
 C, CS = U, S
@@ -68,8 +66,10 @@ def electrode_params(p: AggParams) -> _UParams:
     )
 
 
-class CorrectedModel:
+class CorrectedModel(CondensedModel):
     """Residuals, Jacobians and the condensed Newton step of the corrected agglomerate model."""
+
+    particle = "agglomerate"
 
     def __init__(self, p: AggParams):
         if p.mode == "faithful":
@@ -105,6 +105,7 @@ class CorrectedModel:
         r_W[0] = r_E[0] = 0.0
         r_W[-1] = r_E[-1] = p.R_agg
         self.dV = 4.0 * math.pi / 3.0 * (r_E ** 3 - r_W ** 3)
+        self.weights = self.dV / self.dV.sum()
         tau = p.tau_agg if (p.tau_agg is not None and p.tau_agg > 0) else p.eps_agg ** -0.5
         sig = p.sigma_agg if (p.sigma_agg is not None and p.sigma_agg > 0) else p.sigma
         self.a_g = p.eps_agg / tau / a_h                     # per agglomerate face
@@ -126,6 +127,12 @@ class CorrectedModel:
         ca[..., S] = logit(p.cs_init / self.cs_max)
         return AggState(c, ca)
 
+    def arrays(self, st: AggState):
+        return st.c, st.ca
+
+    def state(self, c, ca):
+        return AggState(c, ca)
+
     def conc(self, st: AggState):
         """Electrolyte concentrations [mol/cm3]: (electrode (nj,), agglomerate pores (nl, nja))."""
         return self.p.c_bulk * np.exp(st.c[:, U]), self.p.c_bulk * np.exp(st.ca[..., U])
@@ -136,7 +143,7 @@ class CorrectedModel:
 
     def mean_cs(self, st: AggState) -> np.ndarray:
         """Volume-average crystal concentration of each agglomerate (nl,)."""
-        return self.cs(st) @ (self.dV / self.dV.sum())
+        return self.cs(st) @ self.weights
 
     # ------------------------------------------------------------------ agglomerate scale
     def agglomerates(self, xa, xaold, dt, xe):
@@ -197,63 +204,26 @@ class CorrectedModel:
         Ra = self.agglomerates(st.ca, old.ca, dt, st.c[self.nodes])[0]
         return Re, Ra
 
-    def newton_step(self, old: AggState, dt: float, I: float, *, backend: str = "fortran",
-                    start: Optional[AggState] = None, history: Optional[list] = None) -> AggState:
-        """One backward-Euler step from `old`, solved by the condensed Newton iteration.
-
-        `start` is the first iterate (default: `old`); `history` collects each iteration's update.
-        """
-        p = self.p
-        nl, na = self.nl, p.nja
-        st = (start or old).copy()
+    def linearize(self, st: AggState, old: AggState, dt, I):
+        """The electrode with the agglomerates' sources R_e + w q, and the agglomerates (CondensedModel)."""
+        Ra, Aa, Ba, Da = self.agglomerates(st.ca, old.ca, dt, st.c[self.nodes])
+        rhs = np.zeros((4, *Ra.shape))
+        rhs[0] = -Ra
+        for k, col in enumerate((U, P1, P2), start=1):
+            rhs[k, :, -1, col] = 1.0
+        Re, Ae, Be, De = self.el.residual_and_blocks(st.c, old.c, dt, I)
+        q, Jq = self.surface_flux(st.ca)
         w = self.s_agg * self.mesh.dx[self.nodes]
-        prev = math.inf
-        for _ in range(p.newton_max_iter):
-            # agglomerates: factor once (all stacked); solve for the update and the three surface responses
-            Ra, Aa, Ba, Da = self.agglomerates(st.ca, old.ca, dt, st.c[self.nodes])
-            rhs = np.zeros((4, nl, na, N))
-            rhs[0] = -Ra
-            for k, col in enumerate((U, P1, P2), start=1):
-                rhs[k, :, na - 1, col] = 1.0
-            Aa, Ba, Da, *r = equilibrate(Aa, Ba, Da, *rhs)
-            try:
-                fac = bandsolver.factor(Aa.reshape(-1, N, N), Ba.reshape(-1, N, N), Da.reshape(-1, N, N),
-                                        backend=backend)
-                sol = [fac.solve(rk.reshape(-1, N)).reshape(nl, na, N) for rk in r]
-            except (bandsolver.NonFiniteError, bandsolver.SingularBlockError) as e:
-                raise SolverFailure(f"agglomerate solve: {e}") from e
-            dxa0 = sol[0]
-            Z = np.stack(sol[1:], axis=-1)       # (nl, na, 4, 3): response to the electrode's u, phi1, phi2
-            # electrode, with the condensed agglomerate sources: R_e + w q, linearized in the agglomerates
-            Re, Ae, Be, De = self.el.residual_and_blocks(st.c, old.c, dt, I)
-            q, Jq = self.surface_flux(st.ca)
-            Re[self.nodes, :3] += w[:, None] * q
-            Jf = Jq.reshape(nl, 3, 2 * N)
-            Be[self.nodes, :3, :3] += w[:, None, None] * np.einsum("lrk,lkc->lrc", Jf,
-                                                                    Z[:, na - 2:].reshape(nl, 2 * N, 3))
-            G = -Re
-            G[self.nodes, :3] -= w[:, None] * np.einsum("lrk,lk->lr", Jf, dxa0[:, na - 2:].reshape(nl, 2 * N))
-            Ae, Be, De, G = equilibrate(Ae, Be, De, G)
-            try:
-                dce = bandsolver.solve(Ae, Be, De, G, backend=backend)
-            except (bandsolver.NonFiniteError, bandsolver.SingularBlockError) as e:
-                raise SolverFailure(f"electrode solve: {e}") from e
-            dca = dxa0 + np.einsum("lnkc,lc->lnk", Z, dce[self.nodes, :3])
-            lam = bounded((dce, dca))
-            # divergence is judged on the damped electrode update: near theta = 0 or 1 a linearized log-odds
-            # update of the agglomerates is legitimately huge, and through the condensation it also inflates
-            # the undamped electrode update; `bounded` scales both down
-            raw = lam * float(np.max(np.abs(dce)))
-            st = AggState(st.c + lam * dce, st.ca + lam * dca)
-            upd = max(physical_update(st.c, dce, frozen_s=True), physical_update(st.ca, dca))
-            if history is not None:
-                history.append(upd)
-            if not math.isfinite(raw) or raw > DIVERGED:
-                break
-            if lam == 1.0 and converged(upd, prev, p.newton_tol):
-                return st
-            prev = upd
-        raise SolverFailure("Newton did not converge")
+        Re[self.nodes, :3] += w[:, None] * q
+        return (Re, Ae, Be, De), (Aa, Ba, Da, rhs), (w, Jq.reshape(self.nl, 3, 2 * N))
+
+    def update_size(self, st: AggState, dx):
+        return max(physical_update(st.c, dx[0], frozen_s=True), physical_update(st.ca, dx[1]))
+
+    def limit_reason(self, st: AggState):
+        ce, ca = self.conc(st)
+        th = self.cs(st) / self.cs_max
+        return limit_reason(min(float(ce.min()), float(ca.min())), self.p.c_bulk, float(th.min()), float(th.max()))
 
     # ------------------------------------------------------------------ outputs
     def foil(self, st: AggState, I: float):
@@ -280,7 +250,7 @@ class AggStepper:
         self.model = CorrectedModel(p)
         self.backend = backend
         from .output import ProfileRecorder
-        self.recorder = ProfileRecorder(p, ["c", "phi1", "phi2", "theta", "theta_surf"], self.profile)
+        self.recorder = ProfileRecorder(p, ["c", "phi1", "phi2", *self.model.theta_names], self.profile)
 
     def profile(self, st, I):
         """x [um] and the profile variables at every electrode node (nmc_model.output)."""
@@ -291,9 +261,8 @@ class AggStepper:
         s, nj = m.mesh.s, len(ce)
         phi1 = st.c[:, P1] - shift
         phi1[:s] = np.nan
-        th = m.cs(st) / m.cs_max
         mean, surf = np.full(nj, np.nan), np.full(nj, np.nan)
-        mean[m.nodes], surf[m.nodes] = th @ (m.dV / m.dV.sum()), th[:, -1]
+        surf[m.nodes], mean[m.nodes] = m.theta_summary(st)
         return m.mesh.x * 1.0e4, {"c": ce, "phi1": phi1, "phi2": st.c[:, P2] - shift, "theta": mean,
                                   "theta_surf": surf}
 
@@ -303,29 +272,14 @@ class AggStepper:
     def newton_step(self, st, h, I):
         return self.model.newton_step(st, h, I, backend=self.backend)
 
-    # ---- restart files (nmc_model.restart) ----
-    def restart_arrays(self, c):
-        if hasattr(c, "xc"):
-            return [("c", c.x), ("xc", c.xc)]
-        if hasattr(c, "ca"):
-            return [("c", c.c), ("xc", c.ca.reshape(c.ca.shape[0], -1))]
-        return [("c", c)]
+    def flat(self, st):
+        return self.model.flat(st)
 
-    def restart_shapes(self):
-        return {name: a.shape for name, a in self.restart_arrays(self.model.initial_state())}
+    def finite(self, st):
+        return self.model.is_finite(st)
 
-    def from_restart(self, arrays):
-        st = self.model.initial_state()
-        if hasattr(st, "xc"):
-            return type(st)(arrays["c"].copy(), arrays["xc"].copy())
-        if hasattr(st, "ca"):
-            return type(st)(arrays["c"].copy(), arrays["xc"].reshape(st.ca.shape).copy())
-        return arrays["c"].copy()
-
-    @staticmethod
-    def flat(st):
-        """The state as one vector, for the adaptive driver's error estimate."""
-        return np.concatenate((st.c.ravel(), st.ca.ravel()))
+    def limit_reason(self, st):
+        return self.model.limit_reason(st)
 
     def voltage(self, st, I):
         return self.model.voltage(st, I)
@@ -341,33 +295,10 @@ class AggStepper:
         return (state, t / 3600.0, m.voltage(st, I), mAhg * p.M * 3.6 / p.F, -eta_li * 1.0e3, i0_li * 1.0e3,
                 float(ce[0]), I * 1.0e3, k, u_li * 1.0e3, x_front, float(ce[-1]))
 
-    @staticmethod
-    def finite(st):
-        return bool(np.all(np.isfinite(st.c)) and np.all(np.isfinite(st.ca)))
-
-    def limit_reason(self, st):
-        m = self.model
-        ce, ca = m.conc(st)
-        th = m.cs(st) / m.cs_max
-        return limit_reason(min(float(ce.min()), float(ca.min())), self.p.c_bulk, float(th.min()), float(th.max()))
-
 
 class AggResult(Result):
     def header_units(self, n):
         return (HEADER + HEADER_EXTRA)[:n], (UNITS + UNITS_EXTRA)[:n]
-
-    def write(self, path) -> None:
-        if self.columns:
-            with open(path, "w") as fh:
-                self.write_columns(fh)
-            return
-        def row(cols):
-            return (f"{cols[0][:5]:>5} " + " ".join(f"{c[:12]:>12}" for c in cols[1:3]) + " "
-                    + " ".join(f"{c[:15]:>15}" for c in cols[3:]))
-        with open(path, "w") as fh:
-            fh.write(row(HEADER + HEADER_EXTRA) + "\n" + row(UNITS + UNITS_EXTRA) + "\n")
-            for r in self.rows:
-                fh.write(format_row(r[0], r[1:]))
 
 
 def run_corrected(p: AggParams, *, max_steps: Optional[int] = None, backend: str = "fortran") -> AggResult:
