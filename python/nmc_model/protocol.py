@@ -80,4 +80,4 @@ def parse(text: str, p) -> list[Step]:
 
 
 def expand(p) -> list[Step]:
-    return parse(p.steps, p) * max(1, p.cycles)
+    return parse(p.steps, p) * p.cycles

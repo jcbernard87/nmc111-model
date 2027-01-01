@@ -39,16 +39,6 @@ AGG_NAMES = {
 AGG_FAITHFUL_ONLY = ("d_agg", "tortuosity_e", "time_mod")
 
 
-def _check_mesh(p, model):
-    """The separator and the cathode each need interior nodes, an agglomerate at least four."""
-    if p.sep_node < 3:
-        raise ValueError("sep_node must be at least 3")
-    if p.nj - p.sep_node < 3:
-        raise ValueError("nj - sep_node must be at least 3")
-    if model == "agglomerate" and p.nja < 4:
-        raise ValueError("nja must be at least 4")
-
-
 def load(path):
     """Read an input file. Returns (params, particle_model, output_file)."""
     text = Path(path).read_text()
@@ -64,7 +54,6 @@ def load(path):
         if model == "crystal":
             from dataclasses import replace
             p = replace(p, particle_model="crystal")
-        _check_mesh(p, model)
         return p, model, extra.get("file", out_file)
     if model != "agglomerate":
         raise ValueError("particle_model must be 'uniform', 'crystal' or 'agglomerate'")
@@ -98,7 +87,6 @@ def load(path):
         p = AggParams.faithful(**values)
     else:
         p = AggParams(mode=mode, **values)
-    _check_mesh(p, model)
     return p, model, out_file
 
 

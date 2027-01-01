@@ -422,6 +422,43 @@ Params read_input(const std::string& path) {
     return p;
 }
 
+// Values no run can use are an error, as in the Python package (Params.validate).
+void validate(const Params& p) {
+    auto need = [](bool ok, const std::string& msg) { if (!ok) throw std::runtime_error(msg); };
+    using Values = std::vector<std::pair<std::string, double>>;
+    for (const auto& [name, x] : Values{
+         {"L_cath_um", p.L_cath_um}, {"L_sep", p.L_sep}, {"tau_sep", p.tau_sep}, {"D", p.D}, {"c_bulk", p.c_bulk},
+         {"z_plus", p.z_plus}, {"M", p.M}, {"rho", p.rho}, {"Q_th", p.Q_th}, {"R_p", p.R_p}, {"alpha_a", p.alpha_a},
+         {"alpha_c", p.alpha_c}, {"D_c", p.D_c}, {"k_Li", p.k_Li}, {"c_Li_ref", p.c_Li_ref}, {"R", p.R}, {"T", p.T},
+         {"F", p.F}, {"cs_init", p.cs_init}, {"t_max", p.t_max}, {"fd_step", p.fd_step},
+         {"newton_tol", p.newton_tol}, {"dt_min", p.dt_min}, {"write_interval", p.write_interval},
+         {"R_agg", p.R_agg}, {"R_xtal", p.R_xtal}, {"time_mod", p.time_mod}, {"mass_loading", p.mass_loading},
+         {"mol_vol", p.mol_vol}, {"c0_init", p.c0_init}, {"dt_s", p.dt_s}})
+        need(x > 0.0, name + " must be positive");
+    for (const auto& [name, x] : Values{
+         {"rtol", p.rtol}, {"atol", p.atol}, {"dt_max", p.dt_max}, {"kappa_bg", p.kappa_bg}})
+        need(x >= 0.0, name + " must be 0 or more");
+    for (const auto& [name, x] : Values{{"eps", p.eps}, {"t_plus", p.t_plus}, {"eps_agg", p.eps_agg}})
+        need(x > 0.0 && x < 1.0, name + " must be between 0 and 1");
+    for (const auto& [name, x] : Values{{"eps_sep", p.eps_sep}, {"eps_AM", p.eps_AM}, {"percent_active", p.percent_active}})
+        need(x > 0.0 && x <= 1.0, name + " must be above 0 and at most 1");
+    need(p.sep_node >= 3, "sep_node must be at least 3, got " + std::to_string(p.sep_node));
+    need(p.n_steps >= 1, "n_steps must be at least 1, got " + std::to_string(p.n_steps));
+    need(p.newton_max_iter >= 1, "newton_max_iter must be at least 1, got " + std::to_string(p.newton_max_iter));
+    need(p.cycles >= 1, "cycles must be at least 1, got " + std::to_string(p.cycles));
+    need(p.profile_every >= 0, "profile_every must be at least 0, got " + std::to_string(p.profile_every));
+    need(p.k_rxn > 0.0 || p.k_rxn == -1.0, "k_rxn must be positive");  // -1: not given
+    need(p.sigma > 0.0 || p.sigma == -1.0, "sigma must be positive");  // -1: not given
+    need(p.D_agg > 0.0 || p.D_agg == -1.0, "D_agg must be positive");
+    need(p.tortuosity_e > 0.0 || p.tortuosity_e == -1.0, "tortuosity_e must be positive");
+    need(p.z_minus < 0.0, "z_minus must be negative");
+    need(p.nj - p.sep_node >= 3, "nj - sep_node must be at least 3");
+    if (p.particle_model == "agglomerate") need(p.nja >= 4, "nja must be at least 4");
+    need(p.V_min < p.V_max, "V_min must be below V_max");
+    need(p.rtol > 0.0 || p.atol > 0.0, "rtol and atol must not both be 0");
+    need(p.dt_min <= (p.dt_max > 0.0 ? p.dt_max : p.write_interval), "dt_min must be at most dt_max (write_interval if that is 0)");
+}
+
 // ============================== model ==============================
 constexpr int NV = 4, IC = 0, IP1 = 1, IP2 = 2, ICS = 3;
 constexpr double THETA_REG = 1.0e-6;  // D-13 regularization threshold
@@ -492,7 +529,7 @@ std::vector<Step> parse_protocol(const std::string& text, double C_rate, double 
         steps.push_back(st);
     }
     std::vector<Step> all;
-    for (int k = 0; k < std::max(1, cycles); ++k) all.insert(all.end(), steps.begin(), steps.end());
+    for (int k = 0; k < cycles; ++k) all.insert(all.end(), steps.begin(), steps.end());
     return all;
 }
 using Mat = double[NV][NV];
@@ -1635,16 +1672,11 @@ void read_restart(const std::string& path, const std::string& model, std::vector
 int main(int argc, char** argv) {
     try {
         Params input = read_input(argc > 1 ? argv[1] : "nmc.nml");
-        // mesh sizes: the separator and the cathode each need interior nodes, an agglomerate at least four
-        if (input.sep_node < 3) throw std::runtime_error("sep_node must be at least 3");
-        if (input.nj - input.sep_node < 3) throw std::runtime_error("nj - sep_node must be at least 3");
-        if (input.particle_model == "agglomerate" && input.nja < 4) throw std::runtime_error("nja must be at least 4");
+        validate(input);
         if (input.mode == "faithful" && (!input.restart_read.empty() || !input.restart_write.empty()))
             throw std::runtime_error("restart files need mode='corrected'");
         if (input.mode == "faithful" && (!input.columns.empty() || !input.profile_file.empty()))
             throw std::runtime_error("columns and profiles need mode='corrected'");
-        if (input.profile_every < 0)
-            throw std::runtime_error("profile_every must be at least 0, got " + std::to_string(input.profile_every));
         if (input.particle_model == "agglomerate" && input.mode == "faithful") return Agglomerate(input).run();
         if (input.particle_model != "uniform" && input.particle_model != "crystal" && input.particle_model != "agglomerate")
             throw std::runtime_error("particle_model must be 'uniform', 'crystal' or 'agglomerate'");
