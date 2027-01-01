@@ -99,18 +99,24 @@ def initial_state(p: Params) -> np.ndarray:
     return c
 
 
+def _log(x: float) -> float:
+    """ln(x) as Fortran and C++ give it: NaN below zero and -Infinity at zero, where math.log raises."""
+    if x > 0.0:
+        return math.log(x)
+    return -math.inf if x == 0.0 else math.nan
+
+
 def _output_row(p: Params, state: str, t: float, c: np.ndarray, mAhg: float):
     lit36 = f32(3.6) if p.mode == "faithful" else 3.6
     equiv = mAhg * p.M * lit36 / p.F
     i0_li = float(kinetics.li_exchange_current(p, c[0, C]))
     alpha = 0.5
-    with np.errstate(invalid="ignore", divide="ignore"):
-        if state == "C":
-            eta = 0.5 * math.log(p.i_app / i0_li) / (alpha * p.F / (p.R * p.T))
-        elif state == "D":
-            eta = -(0.5 * math.log(p.i_app / i0_li)) / (alpha * p.F / (p.R * p.T))
-        else:
-            eta = 0.0
+    if state == "C":                        # NaN: the original takes the logarithm of a negative current (D-12)
+        eta = 0.5 * _log(p.i_app / i0_li) / (alpha * p.F / (p.R * p.T))
+    elif state == "D":
+        eta = -(0.5 * _log(p.i_app / i0_li)) / (alpha * p.F / (p.R * p.T))
+    else:
+        eta = 0.0
     return (state, t / float(3600), c[-1, P1] + eta, equiv, eta * 1.0e3, i0_li * 1.0e3, c[0, C])
 
 

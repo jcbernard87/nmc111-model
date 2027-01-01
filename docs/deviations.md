@@ -36,7 +36,7 @@ Status values: **candidate** (suspected from the source), **confirmed** (demonst
 | D-7 | U, A | fixed | One linearized solve per time step |
 | D-10 | U | fixed (not ported) | Out-of-bounds read at index (SEP_NODE−NJ)/2 in the output routine |
 | D-11 | U, A | fixed | Diffusion current missing from the ionic-current residual |
-| D-12 | U | fixed | Lithium-foil overpotential (RT/F)·ln(I/i₀): singular at zero current, half the Butler–Volmer slope |
+| D-12 | U | fixed | Lithium-foil overpotential (RT/F)·ln(I/i₀): singular at zero current, half the Butler–Volmer slope. On a charge the logarithm of the negative current is NaN |
 | D-14 | A | fixed | Separator uses the same diffusivity for both ions (t₊ = 0.5) while the cathode uses t₊ = 0.375 |
 | D-15 | A | fixed (author's decision) | Two reaction descriptions for one particle: electrode kinetics on solid-sphere agglomerates fix the uptake, and the agglomerate redistributes it with its own kinetics |
 | D-16 | U, A | kept (reviewed); foil term fixed | The OCP contains a Nernst term in the electrolyte concentration. This is consistent with the electrostatic Φ₂ of the Nernst–Planck equations, not double counting. The cell voltage, however, lacks the matching term of the lithium foil (fixed in corrected mode by referencing 0 V to the foil) |
