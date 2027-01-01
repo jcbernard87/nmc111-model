@@ -164,7 +164,28 @@ class AggParams:
         return self.Q_th * self.C_rate
 
     def __post_init__(self):
-        from .uniform.params import check_dt_mode
+        self.validate()
+
+    def validate(self) -> None:
+        """Raise ValueError for values no run can use. The Fortran and C++ programs make the same checks."""
+        from .uniform.params import check_dt_mode, check_limits, check_values
+        check_values(
+            self,
+            positive=("thickness_um", "L_sep", "tau_sep", "D0", "c_bulk", "c0_init", "mass_loading", "sigma", "M", "rho",
+                      "mol_vol", "Q_th", "R_agg", "R_xtal", "rxn_k", "alpha_a", "alpha_c", "k_Li", "c_Li_ref", "R", "T",
+                      "F", "cs_init", "t_max", "time_mod", "dt_s", "fd_step", "newton_tol", "dt_min", "write_interval"),
+            not_negative=("rtol", "atol", "dt_max", "kappa_bg"),
+            fraction=("eps", "t_plus", "eps_agg"),
+            at_least=(("sep_node", 3), ("nja", 4), ("newton_max_iter", 1), ("cycles", 1), ("profile_every", 0)))
+        for name in ("eps_sep", "percent_active"):
+            if not 0 < getattr(self, name) <= 1:
+                raise ValueError(f"{name} must be above 0 and at most 1, got {getattr(self, name)}")
+        for name in ("tortuosity", "D_agg"):                   # the original's fitted values: None unless faithful
+            if getattr(self, name) is not None and not getattr(self, name) > 0:
+                raise ValueError(f"{name} must be positive, got {getattr(self, name)}")
+        if self.nj - self.sep_node < 3:
+            raise ValueError(f"nj - sep_node must be at least 3, got {self.nj - self.sep_node}")
+        check_limits(self)
         check_dt_mode(self)
 
     @property

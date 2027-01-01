@@ -61,7 +61,7 @@ class AggState:
 def electrode_params(p: AggParams) -> _UParams:
     """The electrode's mesh and lithium-foil parameters in the uniform model's form."""
     return _UParams(
-        L_cath_um=p.thickness_um, L_sep=p.L_sep, nj=p.nj, sep_node=p.sep_node, eps=p.eps, eps_AM=0.0,
+        L_cath_um=p.thickness_um, L_sep=p.L_sep, nj=p.nj, sep_node=p.sep_node, eps=p.eps,
         eps_sep=p.eps_sep, tau_sep=p.tau_sep, bruggeman=p.bruggeman, D=p.D0, t_plus=p.t_plus,
         c_bulk=p.c_bulk, sigma=p.sigma, M=p.M, rho=p.rho, Q_th=p.Q_th, k_Li=p.k_Li, c_Li_ref=p.c_Li_ref,
         R=p.R, T=p.T, F=p.F, phi1_init=p.phi1_init, cs_init=p.cs_init, mode="corrected",
