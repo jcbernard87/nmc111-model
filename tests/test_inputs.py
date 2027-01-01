@@ -50,6 +50,23 @@ def test_programs_default_to_the_input_file(model, fortran_exe, cpp_exe, tmp_pat
         assert all(o == outputs[0] for o in outputs[:4])   # Python agrees to rtol 1e-5 (test_cross_language)
 
 
+def test_agglomerate_runs_are_corrected_by_default(fortran_exe, cpp_exe, tmp_path):
+    """Without `mode`, the Fortran and C++ programs took 'faithful' and asked for values that are not distributed."""
+    text = (f"&model\n  particle_model = 'agglomerate'\n/\n&cell\n  nj = 30\n/\n&agglomerate\n  nja = 12\n/\n"
+            f"&protocol\n  steps = '{SHORT}'\n/\n&output\n  file = 'out.txt'\n/\n")
+    with_mode = text + "&numerics\n  mode = 'corrected'\n/\n"
+    outputs = []
+    for nml in (text, with_mode):
+        (tmp_path / "in.nml").write_text(nml)
+        for exe in (fortran_exe, cpp_exe):
+            r = subprocess.run([str(exe), "in.nml"], cwd=tmp_path, capture_output=True, text=True)
+            assert r.returncode == 0, r.stdout + r.stderr
+            outputs.append((tmp_path / "out.txt").read_bytes())
+        run_file(tmp_path / "in.nml", out=tmp_path / "py.txt")
+        outputs.append((tmp_path / "py.txt").read_bytes())
+    assert all(o == outputs[0] for o in outputs)
+
+
 @pytest.mark.parametrize("model,missing", [("uniform", "k_rxn and sigma"), ("agglomerate", "D_agg")])
 def test_faithful_needs_the_fitted_values(model, missing, fortran_exe, cpp_exe, tmp_path):
     nml = tmp_path / "f.nml"
