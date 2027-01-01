@@ -197,7 +197,7 @@ class CorrectedModel:
         Ra = self.agglomerates(st.ca, old.ca, dt, st.c[self.nodes])[0]
         return Re, Ra
 
-    def newton_step(self, old: AggState, dt: float, I: float, *, backend: str = "cpp",
+    def newton_step(self, old: AggState, dt: float, I: float, *, backend: str = "fortran",
                     start: Optional[AggState] = None, history: Optional[list] = None) -> AggState:
         """One backward-Euler step from `old`, solved by the condensed Newton iteration.
 
@@ -275,7 +275,7 @@ UNITS_EXTRA = ("mA/cm2", "#", "mV", "LixNMC", "mol/cm3")
 class AggStepper:
     """The corrected agglomerate model as a stepper for nmc_model.driver."""
 
-    def __init__(self, p: AggParams, *, backend: str = "cpp"):
+    def __init__(self, p: AggParams, *, backend: str = "fortran"):
         self.p = p
         self.model = CorrectedModel(p)
         self.backend = backend
@@ -370,6 +370,6 @@ class AggResult(Result):
                 fh.write(format_row(r[0], r[1:]))
 
 
-def run_corrected(p: AggParams, *, max_steps: Optional[int] = None, backend: str = "cpp") -> AggResult:
+def run_corrected(p: AggParams, *, max_steps: Optional[int] = None, backend: str = "fortran") -> AggResult:
     from .uniform.simulate import run_with_restarts
     return run_with_restarts(AggStepper(p, backend=backend), "agglomerate", AggResult(), max_steps)

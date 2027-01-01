@@ -44,6 +44,7 @@ Status values: **candidate** (suspected from the source), **confirmed** (demonst
 | D-18 | A | fixed | The electrode and agglomerate scales are solved one after the other, not together |
 | D-19 | A | fixed | The output timer `last_write_time` is never initialized, so which rows are written depends on leftover memory |
 | D-20 | U, A | fixed | The OCP's Redlich-Kister sum evaluates 0/0 in its k = 0 term, 2θk(1−θ)/(2θ−1)^(1−k), at θ = 1/2 exactly, so U is NaN there: a corrected run started at θ = 1/2 stopped at once with `solver_fail` (found 2026-10-04). The term is zero for every θ; corrected mode evaluates the k = 0 term as 2θ − 1 alone, which is bit-identical elsewhere |
+| D-21 | A | kept | The time step is meant to shrink 100 times when the electrolyte at the collector falls to 10⁻⁵ mol/cm³, but the test for 10⁻⁴ comes first and shrinks it 10 times, so the smaller step is never used. Corrected mode does not use this rule |
 
 ## Evidence (T4, instrumented private copies)
 

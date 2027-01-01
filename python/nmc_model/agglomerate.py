@@ -74,8 +74,6 @@ class AggParams:
     T: float = 298.0
     F: float = 96485.0
     PI: float = 3.141592654
-    ramp_start: float = 50.0           # the current starts at I/ramp_start ...
-    ramp_factor: float = 1.5           # ... and grows by this factor per step
     fd_step: float = 1.0e-6
     # --- corrected mode only (docs/model.md section 6) ---
     bruggeman: float = -0.5            # electrode tortuosity = eps**bruggeman (the fitted `tortuosity` is faithful only)
@@ -455,13 +453,12 @@ class Model:
         return A, B, D, g, i
 
     # -------------------------------------------------------------------- agglomerate scale
-    def assemble_agglomerates(self, ca, phi2_electrode, dcs_dt):
+    def assemble_agglomerates(self, ca, phi2_electrode, dcs_dt, dt):
         """Blocks for the agglomerates at every node in ca (shape (nl, nja, 4))."""
         p = self.p
         F, a, ea, sig = p.F, p.spec_a_agg, p.eps_agg, p.sigma
         z, zn = 1.0, -1.0
         F2 = F * F
-        dt = self._dt
         nl, na = ca.shape[:2]
         aW, aE, bW, bE = (np.broadcast_to(v, (nl, na)) for v in self.faces_a)
         cW, cE, gW, gE = _face_values(ca, aW, aE, bW, bE)
@@ -642,13 +639,13 @@ def run(p: AggParams, *, max_steps: Optional[int] = None, backend: str = "fortra
             dt = dt * 1.0001
         elif c[-1, C] <= thr_depleted:
             dt = float(f32t / np.float32(np.float32(n_steps) * np.float32(10.0)))
-        elif c[-1, C] <= f32(0.00001):
+        elif c[-1, C] <= f32(0.00001):                   # never reached, as in the original (D-21)
             dt = float(f32t / np.float32(np.float32(n_steps) * np.float32(100.0)))
         else:
             dt = dt_nominal
         t = t + dt
 
-        # current ramp
+        # the original's current ramp: I/50, then 1.5 times more per step
         if ramp == 1.0:
             current = p.i_final / 50.0
             ramp = 2.0
@@ -665,8 +662,7 @@ def run(p: AggParams, *, max_steps: Optional[int] = None, backend: str = "fortra
         c = c + dc
 
         # agglomerate scale, with the electrode solid uptake of this step (D-18)
-        m._dt = dt
-        Aa, Ba, Da, Ga = m.assemble_agglomerates(ca[s:], c[s:, P2], dc[s:, CS] / dt)
+        Aa, Ba, Da, Ga = m.assemble_agglomerates(ca[s:], c[s:, P2], dc[s:, CS] / dt, dt)
         for k in range(nj - s):
             dca = _solve_faithful(Aa[k], Ba[k], Da[k], Ga[k], backend)
             ca[s + k] = ca[s + k] + dca
