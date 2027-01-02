@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- **Comparison with PyBaMM** (#18): the uniform-particle corrected model and PyBaMM's half-cell DFN agree within 0.02 mV between 2 % and 95 % of the capacity, from 0.5C to an electrolyte-limited discharge (docs/validation.md section 3). New optional extra `benchmark`, `benchmarks/pybamm_dfn.py`, `tests/test_pybamm.py` and a weekly workflow. No change to the model.
+
 ## 0.4.0 (2026-11-10)
 
 - **bandsolver 0.1.3** (CMake fetch, CI, README): its Fortran small-block solve is faster and bit-identical, so the output is unchanged. CI runs on macOS 15 (GitHub retired its macOS 14 runners on 2 November 2026).
