@@ -1542,7 +1542,9 @@ contains
 
     subroutine agg_defaults()
         !! Agglomerate-model defaults: the original template's geometry and materials, with generic
-        !! loading, thickness, conductivity and rate constant (docs/parameters.md).
+        !! loading, thickness, conductivity and rate constant (docs/parameters.md). Corrected unless the file
+        !! says otherwise: faithful runs need values that are not distributed.
+        mode = 'corrected'
         nj = 75; sep_node = 22; L_sep = 25.0e-4_dp; L_cath_um = 100.0_dp
         eps = 0.4_dp; eps_sep = 0.39_dp; tau_sep = 4.0_dp
         D = 2.89e-6_dp; t_plus = 0.375_dp; c_bulk = 1.0e-3_dp
